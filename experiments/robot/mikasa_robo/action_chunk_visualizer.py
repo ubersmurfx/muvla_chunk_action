@@ -145,12 +145,15 @@ class EpisodeL2PlotPath:
 
 
 class ChunkSurpriseTracker:
-    """Collect per-step chunk L2 metrics and plot one figure per episode.
+    """Collect per-step chunk metrics and plot one figure per episode.
 
-    Primary metric (y-axis): ``overlap_l2_mean`` — mean L2 between aligned
-    receding-horizon chunk overlap pairs C_{t-1}[k] vs C_t[k-1].
+    Metrics (receding-horizon overlap C_{t-1}[k] vs C_t[k-1]):
+      - overlap_l2_mean / max: full 7D L2
+      - overlap_xyz_mean: L2 on Δxyz only
+      - overlap_grip_mean: |Δgripper| only
+      - exec_l2: L2 between executed chunk[0] actions
 
-    Step 0 has no previous chunk → L2 is recorded as NaN (gap on the plot).
+    Step 0 has no previous chunk → NaN (gap on the plot).
     """
 
     def __init__(self, output_dir: Union[str, Path], *, dpi: int = 120) -> None:
@@ -162,6 +165,8 @@ class ChunkSurpriseTracker:
         self._steps: list[int] = []
         self._l2_mean: list[float] = []
         self._l2_max: list[float] = []
+        self._xyz_mean: list[float] = []
+        self._grip_mean: list[float] = []
         self._exec_l2: list[float] = []
         self._plot_paths: list[EpisodeL2PlotPath] = []
 
@@ -172,6 +177,8 @@ class ChunkSurpriseTracker:
         self._steps = []
         self._l2_mean = []
         self._l2_max = []
+        self._xyz_mean = []
+        self._grip_mean = []
         self._exec_l2 = []
 
     def record(
@@ -184,16 +191,21 @@ class ChunkSurpriseTracker:
             raise RuntimeError("call begin_episode() before record()")
         self._steps.append(int(step_idx))
         if metrics is None:
-            self._l2_mean.append(float("nan"))
-            self._l2_max.append(float("nan"))
-            self._exec_l2.append(float("nan"))
+            nan = float("nan")
+            self._l2_mean.append(nan)
+            self._l2_max.append(nan)
+            self._xyz_mean.append(nan)
+            self._grip_mean.append(nan)
+            self._exec_l2.append(nan)
         else:
             self._l2_mean.append(float(metrics.overlap_l2_mean))
             self._l2_max.append(float(metrics.overlap_l2_max))
+            self._xyz_mean.append(float(metrics.overlap_xyz_mean))
+            self._grip_mean.append(float(metrics.overlap_grip_mean))
             self._exec_l2.append(float(metrics.exec_l2))
 
     def end_episode(self) -> Optional[EpisodeL2PlotPath]:
-        """Save L2-vs-step plot + CSV; clear episode buffers."""
+        """Save channel-split plot + CSV; clear episode buffers."""
         if self._episode_idx is None or self._ep_dir is None or not self._steps:
             self._episode_idx = None
             self._ep_dir = None
@@ -207,20 +219,31 @@ class ChunkSurpriseTracker:
         steps = np.asarray(self._steps, dtype=np.int64)
         l2_mean = np.asarray(self._l2_mean, dtype=np.float64)
         l2_max = np.asarray(self._l2_max, dtype=np.float64)
+        xyz_mean = np.asarray(self._xyz_mean, dtype=np.float64)
+        grip_mean = np.asarray(self._grip_mean, dtype=np.float64)
         exec_l2 = np.asarray(self._exec_l2, dtype=np.float64)
 
-        fig, ax = plt.subplots(figsize=(10, 4.5))
-        ax.plot(steps, l2_mean, "-o", color="C0", markersize=5, linewidth=2, label="overlap L2 mean")
-        ax.plot(steps, l2_max, "--", color="C1", alpha=0.7, linewidth=1.5, label="overlap L2 max")
-        ax.plot(steps, exec_l2, ":", color="C2", alpha=0.8, linewidth=1.5, label="exec L2 (chunk[0])")
-        ax.set_xlabel("frame / step T")
-        ax.set_ylabel("L2")
-        ax.set_title(
-            f"Episode {self._episode_idx} — chunk overlap L2 vs step  "
+        fig, (ax0, ax1) = plt.subplots(2, 1, figsize=(10, 7.5), sharex=True)
+
+        ax0.plot(steps, l2_mean, "-o", color="C0", markersize=5, linewidth=2, label="full L2 mean (7D)")
+        ax0.plot(steps, xyz_mean, "-s", color="C3", markersize=4, linewidth=2, label="xyz L2 mean")
+        ax0.plot(steps, l2_max, "--", color="C1", alpha=0.6, linewidth=1.2, label="full L2 max")
+        ax0.plot(steps, exec_l2, ":", color="C2", alpha=0.8, linewidth=1.5, label="exec L2 (chunk[0])")
+        ax0.set_ylabel("L2")
+        ax0.set_title(
+            f"Episode {self._episode_idx} — chunk overlap by channel  "
             f"(T={len(steps)} frames)"
         )
-        ax.grid(True, alpha=0.3)
-        ax.legend(loc="upper right", fontsize=8)
+        ax0.grid(True, alpha=0.3)
+        ax0.legend(loc="upper right", fontsize=8)
+
+        ax1.plot(steps, grip_mean, "-o", color="C4", markersize=5, linewidth=2, label="gripper |Δ| mean")
+        ax1.set_xlabel("frame / step T")
+        ax1.set_ylabel("|Δ gripper|")
+        ax1.set_ylim(bottom=-0.02)
+        ax1.grid(True, alpha=0.3)
+        ax1.legend(loc="upper right", fontsize=8)
+
         fig.tight_layout()
 
         fig_path = self._ep_dir / f"ep{self._episode_idx:03d}_l2.png"
@@ -229,9 +252,12 @@ class ChunkSurpriseTracker:
 
         csv_path = self._ep_dir / f"ep{self._episode_idx:03d}_l2.csv"
         with csv_path.open("w") as f:
-            f.write("step,overlap_l2_mean,overlap_l2_max,exec_l2\n")
-            for s, a, b, c in zip(steps, l2_mean, l2_max, exec_l2):
-                f.write(f"{int(s)},{a:.8f},{b:.8f},{c:.8f}\n")
+            f.write(
+                "step,overlap_l2_mean,overlap_l2_max,overlap_xyz_mean,overlap_grip_mean,exec_l2\n"
+            )
+            for row in zip(steps, l2_mean, l2_max, xyz_mean, grip_mean, exec_l2):
+                s, a, b, c, d, e = row
+                f.write(f"{int(s)},{a:.8f},{b:.8f},{c:.8f},{d:.8f},{e:.8f}\n")
 
         out = EpisodeL2PlotPath(
             episode_idx=self._episode_idx,
@@ -244,6 +270,8 @@ class ChunkSurpriseTracker:
         self._steps = []
         self._l2_mean = []
         self._l2_max = []
+        self._xyz_mean = []
+        self._grip_mean = []
         self._exec_l2 = []
         return out
 
