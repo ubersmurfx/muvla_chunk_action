@@ -840,6 +840,7 @@ def get_vla_action(
     memory_state: Optional[torch.Tensor] = None,
     use_memory_mask: bool = False,
     attention_mask_mode: str = "custom",
+    projected_patches_out: Optional[list] = None,
 ):
     """
     Generate action predictions with the VLA policy.
@@ -901,7 +902,12 @@ def get_vla_action(
         # Generate action
         if action_head is None:
             # Standard VLA output (single-image inputs, discrete actions)
-            action, _ = vla.predict_action(**inputs, unnorm_key=cfg.unnorm_key, do_sample=False)
+            action, _ = vla.predict_action(
+                **inputs,
+                unnorm_key=cfg.unnorm_key,
+                do_sample=False,
+                projected_patches_out=projected_patches_out,
+            )
             new_memory_state = None
         else:
             # Custom action head for continuous actions
@@ -917,6 +923,7 @@ def get_vla_action(
                 memory_state=memory_state,
                 use_memory_mask=use_memory_mask,
                 attention_mask_mode=attention_mask_mode,
+                projected_patches_out=projected_patches_out,
             )
             if use_memory_mask and memory_state is not None:
                 action, _, new_memory_state = result

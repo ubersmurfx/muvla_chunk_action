@@ -84,7 +84,7 @@ class ChunkOverlapMetrics:
     Compares C_{t-1}[k] with C_t[k-1] for k=1..H-1 (aligned overlap).
 
     L2 fields use an unweighted mean/max over overlap pairs.
-    BID fields follow Bidirectional Decoding backward coherence (Liu et al.):
+    BID fields follow Bidirectional Decoding backward coherence:
 
         L_B = sum_{tau=0}^{H-2}  rho^tau * || C_t[tau] - C_{t-1}[tau+1] ||_2
 
@@ -102,20 +102,29 @@ class ChunkOverlapMetrics:
     bid_rho: float
 
 
+@dataclass
+class VlmPatchSurpriseMetrics:
+    """L2 surprise on mean-pooled projected vision tokens (after projector).
+
+    Features are vision-only patch embeddings in LLM space, before proprio
+    / memory tokens are concatenated. With two cameras the sequence is
+    [top patches | wrist patches].
+    """
+
+    vlm_l2_all: float
+    vlm_l2_top: float
+    vlm_l2_wrist: float
+    num_patches: int
+    num_images: int
+
+
 def compute_chunk_overlap_metrics(
     prev_chunk: ArrayLike,
     curr_chunk: ArrayLike,
     *,
     rho: float = 0.5,
 ) -> ChunkOverlapMetrics:
-    """Measure how much the predicted plan shifted between two RH steps.
-
-    Under receding horizon, if the scene is stable the tail of the previous
-    chunk should match the head of the current chunk. A spike in these values
-    may indicate an external event (observation / task phase change).
-
-    ``rho`` is the BID temporal-coherence decay (paper default 0.5).
-    """
+    """Measure how much the predicted plan shifted between two RH steps."""
     prev = _as_chunk(prev_chunk)
     curr = _as_chunk(curr_chunk)
     if prev.shape[0] != curr.shape[0]:
@@ -128,9 +137,6 @@ def compute_chunk_overlap_metrics(
     bid_lb = 0.0
     bid_lb_xyz = 0.0
     bid_lb_grip = 0.0
-    # Overlap pairs: prev[k] vs curr[k-1] for k=1..H-1
-    # BID index tau=0..H-2 corresponds to weight rho^tau on that pair
-    #   (curr[tau] vs prev[tau+1]) — nearer horizon → larger weight.
     for k in range(1, H):
         tau = k - 1
         w = float(rho) ** tau
@@ -159,8 +165,57 @@ def compute_chunk_overlap_metrics(
     )
 
 
-def format_chunk_overlap_log(step: int, metrics: ChunkOverlapMetrics) -> str:
-    return (
+def compute_vlm_patch_surprise(
+    prev_patches: ArrayLike,
+    curr_patches: ArrayLike,
+    *,
+    num_images: int = 2,
+) -> VlmPatchSurpriseMetrics:
+    """L2 between mean-pooled projected patches at consecutive steps."""
+    prev = np.asarray(prev_patches, dtype=np.float64)
+    curr = np.asarray(curr_patches, dtype=np.float64)
+    if prev.ndim == 3:
+        prev = prev[0]
+    if curr.ndim == 3:
+        curr = curr[0]
+    if prev.ndim != 2 or curr.ndim != 2:
+        raise ValueError(f"expected (N, D) patch tensors, got {prev.shape} / {curr.shape}")
+    if prev.shape != curr.shape:
+        raise ValueError(f"patch shape mismatch: {prev.shape} vs {curr.shape}")
+    n_patches, _dim = curr.shape
+    if num_images < 1:
+        raise ValueError("num_images must be >= 1")
+    if n_patches % int(num_images) != 0:
+        raise ValueError(
+            f"num_patches={n_patches} not divisible by num_images={num_images}"
+        )
+    n_per = n_patches // int(num_images)
+
+    def _mean_l2(a: np.ndarray, b: np.ndarray) -> float:
+        return float(np.linalg.norm(a.mean(axis=0) - b.mean(axis=0)))
+
+    vlm_all = _mean_l2(prev, curr)
+    vlm_top = _mean_l2(prev[:n_per], curr[:n_per])
+    if int(num_images) > 1:
+        vlm_wrist = _mean_l2(prev[n_per : 2 * n_per], curr[n_per : 2 * n_per])
+    else:
+        vlm_wrist = float("nan")
+
+    return VlmPatchSurpriseMetrics(
+        vlm_l2_all=vlm_all,
+        vlm_l2_top=vlm_top,
+        vlm_l2_wrist=vlm_wrist,
+        num_patches=int(n_patches),
+        num_images=int(num_images),
+    )
+
+
+def format_chunk_overlap_log(
+    step: int,
+    metrics: ChunkOverlapMetrics,
+    vlm: Optional[VlmPatchSurpriseMetrics] = None,
+) -> str:
+    msg = (
         f"[chunk-surprise] step={step} "
         f"overlap_l2_mean={metrics.overlap_l2_mean:.6f} "
         f"overlap_l2_max={metrics.overlap_l2_max:.6f} "
@@ -172,6 +227,13 @@ def format_chunk_overlap_log(step: int, metrics: ChunkOverlapMetrics) -> str:
         f"bid_lb_grip={metrics.bid_lb_grip:.6f} "
         f"bid_rho={metrics.bid_rho:.2f}"
     )
+    if vlm is not None:
+        msg += (
+            f" vlm_l2_all={vlm.vlm_l2_all:.6f} "
+            f"vlm_l2_top={vlm.vlm_l2_top:.6f} "
+            f"vlm_l2_wrist={vlm.vlm_l2_wrist:.6f}"
+        )
+    return msg
 
 
 @dataclass
@@ -182,16 +244,12 @@ class EpisodeL2PlotPath:
 
 
 class ChunkSurpriseTracker:
-    """Collect per-step chunk metrics and plot one figure per episode.
+    """Collect per-step chunk + VLM metrics and plot one figure per episode.
 
-    Metrics (receding-horizon overlap C_{t-1}[k] vs C_t[k-1]):
-      - overlap_l2_mean / max: full 7D L2 (unweighted)
-      - overlap_xyz_mean: L2 on Δxyz only
-      - overlap_grip_mean: |Δgripper| only
-      - exec_l2: L2 between executed chunk[0] actions
-      - bid_lb / bid_lb_xyz / bid_lb_grip: BID backward coherence L_B
-
-    Step 0 has no previous chunk → NaN (gap on the plot).
+    Metrics:
+      - overlap L2 / BID L_B on action chunks (RH overlap)
+      - vlm_l2_{all,top,wrist} on projected vision patches
+    Step 0 has no previous step → NaN.
     """
 
     def __init__(
@@ -216,6 +274,9 @@ class ChunkSurpriseTracker:
         self._bid_lb: list[float] = []
         self._bid_lb_xyz: list[float] = []
         self._bid_lb_grip: list[float] = []
+        self._vlm_all: list[float] = []
+        self._vlm_top: list[float] = []
+        self._vlm_wrist: list[float] = []
         self._plot_paths: list[EpisodeL2PlotPath] = []
 
     def begin_episode(self, episode_idx: int) -> None:
@@ -231,18 +292,21 @@ class ChunkSurpriseTracker:
         self._bid_lb = []
         self._bid_lb_xyz = []
         self._bid_lb_grip = []
+        self._vlm_all = []
+        self._vlm_top = []
+        self._vlm_wrist = []
 
     def record(
         self,
         step_idx: int,
         metrics: Optional[ChunkOverlapMetrics] = None,
+        vlm: Optional[VlmPatchSurpriseMetrics] = None,
     ) -> None:
-        """Record metrics for step ``step_idx``. Pass metrics=None for step 0."""
         if self._episode_idx is None:
             raise RuntimeError("call begin_episode() before record()")
         self._steps.append(int(step_idx))
+        nan = float("nan")
         if metrics is None:
-            nan = float("nan")
             self._l2_mean.append(nan)
             self._l2_max.append(nan)
             self._xyz_mean.append(nan)
@@ -260,9 +324,16 @@ class ChunkSurpriseTracker:
             self._bid_lb.append(float(metrics.bid_lb))
             self._bid_lb_xyz.append(float(metrics.bid_lb_xyz))
             self._bid_lb_grip.append(float(metrics.bid_lb_grip))
+        if vlm is None:
+            self._vlm_all.append(nan)
+            self._vlm_top.append(nan)
+            self._vlm_wrist.append(nan)
+        else:
+            self._vlm_all.append(float(vlm.vlm_l2_all))
+            self._vlm_top.append(float(vlm.vlm_l2_top))
+            self._vlm_wrist.append(float(vlm.vlm_l2_wrist))
 
     def end_episode(self) -> Optional[EpisodeL2PlotPath]:
-        """Save L2 + BID channel-split plot + CSV; clear episode buffers."""
         if self._episode_idx is None or self._ep_dir is None or not self._steps:
             self._episode_idx = None
             self._ep_dir = None
@@ -282,8 +353,12 @@ class ChunkSurpriseTracker:
         bid_lb = np.asarray(self._bid_lb, dtype=np.float64)
         bid_lb_xyz = np.asarray(self._bid_lb_xyz, dtype=np.float64)
         bid_lb_grip = np.asarray(self._bid_lb_grip, dtype=np.float64)
+        vlm_all = np.asarray(self._vlm_all, dtype=np.float64)
+        vlm_top = np.asarray(self._vlm_top, dtype=np.float64)
+        vlm_wrist = np.asarray(self._vlm_wrist, dtype=np.float64)
 
-        fig, (ax0, ax1, ax2) = plt.subplots(3, 1, figsize=(10, 9.5), sharex=True)
+        fig, axes = plt.subplots(4, 1, figsize=(10, 11.5), sharex=True)
+        ax0, ax1, ax2, ax3 = axes
 
         ax0.plot(steps, l2_mean, "-o", color="C0", markersize=5, linewidth=2, label="full L2 mean (7D)")
         ax0.plot(steps, xyz_mean, "-s", color="C3", markersize=4, linewidth=2, label="xyz L2 mean")
@@ -291,7 +366,7 @@ class ChunkSurpriseTracker:
         ax0.plot(steps, exec_l2, ":", color="C2", alpha=0.8, linewidth=1.5, label="exec L2 (chunk[0])")
         ax0.set_ylabel("L2")
         ax0.set_title(
-            f"Episode {self._episode_idx} — chunk overlap L2 + BID  "
+            f"Episode {self._episode_idx} — L2 + BID + VLM projected patches  "
             f"(T={len(steps)} frames, ρ={self.bid_rho:g})"
         )
         ax0.grid(True, alpha=0.3)
@@ -303,13 +378,20 @@ class ChunkSurpriseTracker:
         ax1.grid(True, alpha=0.3)
         ax1.legend(loc="upper right", fontsize=8)
 
-        ax2.plot(steps, grip_mean, "-o", color="C4", markersize=5, linewidth=2, label="gripper |Δ| mean (unweighted)")
-        ax2.plot(steps, bid_lb_grip, "-^", color="C5", markersize=4, linewidth=1.5, label=r"BID $\mathcal{L}_B$ grip")
-        ax2.set_xlabel("frame / step T")
-        ax2.set_ylabel("|Δ gripper|")
-        ax2.set_ylim(bottom=-0.02)
+        ax2.plot(steps, vlm_all, "-o", color="C0", markersize=5, linewidth=2, label="VLM L2 all")
+        ax2.plot(steps, vlm_top, "-s", color="C3", markersize=4, linewidth=2, label="VLM L2 top")
+        ax2.plot(steps, vlm_wrist, "-^", color="C2", markersize=4, linewidth=1.5, label="VLM L2 wrist")
+        ax2.set_ylabel("VLM patch L2")
         ax2.grid(True, alpha=0.3)
         ax2.legend(loc="upper right", fontsize=8)
+
+        ax3.plot(steps, grip_mean, "-o", color="C4", markersize=5, linewidth=2, label="gripper |Δ| mean")
+        ax3.plot(steps, bid_lb_grip, "-^", color="C5", markersize=4, linewidth=1.5, label=r"BID $\mathcal{L}_B$ grip")
+        ax3.set_xlabel("frame / step T")
+        ax3.set_ylabel("|Δ gripper|")
+        ax3.set_ylim(bottom=-0.02)
+        ax3.grid(True, alpha=0.3)
+        ax3.legend(loc="upper right", fontsize=8)
 
         fig.tight_layout()
 
@@ -321,16 +403,19 @@ class ChunkSurpriseTracker:
         with csv_path.open("w") as f:
             f.write(
                 "step,overlap_l2_mean,overlap_l2_max,overlap_xyz_mean,overlap_grip_mean,"
-                "exec_l2,bid_lb,bid_lb_xyz,bid_lb_grip,bid_rho\n"
+                "exec_l2,bid_lb,bid_lb_xyz,bid_lb_grip,bid_rho,"
+                "vlm_l2_all,vlm_l2_top,vlm_l2_wrist\n"
             )
             for row in zip(
                 steps, l2_mean, l2_max, xyz_mean, grip_mean, exec_l2,
                 bid_lb, bid_lb_xyz, bid_lb_grip,
+                vlm_all, vlm_top, vlm_wrist,
             ):
-                s, a, b, c, d, e, bl, bx, bg = row
+                s, a, b, c, d, e, bl, bx, bg, va, vt, vw = row
                 f.write(
                     f"{int(s)},{a:.8f},{b:.8f},{c:.8f},{d:.8f},{e:.8f},"
-                    f"{bl:.8f},{bx:.8f},{bg:.8f},{self.bid_rho:.4f}\n"
+                    f"{bl:.8f},{bx:.8f},{bg:.8f},{self.bid_rho:.4f},"
+                    f"{va:.8f},{vt:.8f},{vw:.8f}\n"
                 )
 
         out = EpisodeL2PlotPath(
@@ -350,6 +435,9 @@ class ChunkSurpriseTracker:
         self._bid_lb = []
         self._bid_lb_xyz = []
         self._bid_lb_grip = []
+        self._vlm_all = []
+        self._vlm_top = []
+        self._vlm_wrist = []
         return out
 
     @property
@@ -715,9 +803,11 @@ __all__ = [
     "StepTrajectoryPaths",
     "EpisodeFullTrajectoryPaths",
     "ChunkOverlapMetrics",
+    "VlmPatchSurpriseMetrics",
     "integrate_delta_ee_trajectory",
     "render_episode_full_trajectory",
     "compute_chunk_overlap_metrics",
+    "compute_vlm_patch_surprise",
     "format_chunk_overlap_log",
     "ChunkSurpriseTracker",
     "EpisodeL2PlotPath",

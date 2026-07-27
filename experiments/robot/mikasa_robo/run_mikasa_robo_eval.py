@@ -95,6 +95,7 @@ with contextlib.redirect_stdout(_startup_stdout):
     ActionChunkVisualizer,
     ChunkSurpriseTracker,
     compute_chunk_overlap_metrics,
+    compute_vlm_patch_surprise,
     format_chunk_overlap_log,
 )
     from experiments.robot.robot_utils import (
@@ -510,20 +511,28 @@ def _log_chunk_surprise_step(
     enabled: bool,
     tracker: Optional[ChunkSurpriseTracker] = None,
     bid_rho: float = 0.5,
+    prev_proj: Optional[np.ndarray] = None,
+    curr_proj: Optional[np.ndarray] = None,
+    num_images_in_input: int = 2,
 ) -> None:
     if not enabled and tracker is None:
         return
+    vlm = None
+    if prev_proj is not None and curr_proj is not None:
+        vlm = compute_vlm_patch_surprise(
+            prev_proj, curr_proj, num_images=num_images_in_input
+        )
     if prev_chunk is None:
         if enabled:
             log_message(f"[chunk-surprise] step={step} (no previous chunk)", log_file)
         if tracker is not None:
-            tracker.record(step, metrics=None)
+            tracker.record(step, metrics=None, vlm=None)
         return
     metrics = compute_chunk_overlap_metrics(prev_chunk, chunk_arr, rho=bid_rho)
     if enabled:
-        log_message(format_chunk_overlap_log(step, metrics), log_file)
+        log_message(format_chunk_overlap_log(step, metrics, vlm=vlm), log_file)
     if tracker is not None:
-        tracker.record(step, metrics=metrics)
+        tracker.record(step, metrics=metrics, vlm=vlm)
 
 
 def _env_reset_with_seed(env, seed: int):
@@ -645,6 +654,7 @@ def run_episode(
     mem_state_delta_l1_max = 0.0
     mem_state_delta_l1_min = float("inf")
     prev_chunk: Optional[np.ndarray] = None
+    prev_proj: Optional[np.ndarray] = None
 
     try:
         for step in range(episode_timeout):
@@ -654,6 +664,7 @@ def run_episode(
             if cfg.receding_horizon:
                 # Receding horizon control: re-query model every step, execute only first action
                 mem_input = mem_state  # save M^in_t for EMA blend
+                patches_out: list = []
                 result = get_action(
                     cfg,
                     model,
@@ -665,6 +676,7 @@ def run_episode(
                     memory_state=mem_state,
                     use_memory_mask=cfg.use_memory,
                     attention_mask_mode=cfg.attention_mask_mode,
+                    projected_patches_out=patches_out if cfg.log_chunk_surprise else None,
                 )
                 forward_calls += 1
                 if cfg.use_memory and mem_state is not None:
@@ -690,6 +702,9 @@ def run_episode(
                     f"Expected chunk of length {NUM_ACTIONS_CHUNK}, got {len(actions)}"
                 )
                 chunk_arr = _actions_list_to_chunk(actions)
+                curr_proj = None
+                if patches_out:
+                    curr_proj = patches_out[0].detach().float().cpu().numpy()
                 try:
                     _log_chunk_surprise_step(
                         prev_chunk,
@@ -699,10 +714,15 @@ def run_episode(
                         cfg.log_chunk_surprise,
                         tracker=surprise_tracker,
                         bid_rho=cfg.bid_rho,
+                        prev_proj=prev_proj,
+                        curr_proj=curr_proj,
+                        num_images_in_input=cfg.num_images_in_input,
                     )
                 except Exception as surprise_ex:
                     log_message(f"[chunk-surprise] step {step} failed: {surprise_ex}", log_file)
                 prev_chunk = chunk_arr.copy()
+                if curr_proj is not None:
+                    prev_proj = curr_proj
                 if chunk_viz is not None:
                     try:
                         proprio_now = get_mikasa_proprio(obs)
@@ -718,6 +738,7 @@ def run_episode(
                 # Open-loop chunking: requery model when action queue is empty
                 if len(action_queue) == 0:
                     mem_input = mem_state  # save M^in_t for EMA blend
+                    patches_out: list = []
                     result = get_action(
                         cfg,
                         model,
@@ -729,6 +750,7 @@ def run_episode(
                         memory_state=mem_state,
                         use_memory_mask=cfg.use_memory,
                         attention_mask_mode=cfg.attention_mask_mode,
+                        projected_patches_out=patches_out if cfg.log_chunk_surprise else None,
                     )
                     if cfg.use_memory and mem_state is not None:
                         actions, new_mem = result
@@ -739,6 +761,9 @@ def run_episode(
                     else:
                         actions = result
                     chunk_arr = _actions_list_to_chunk(actions)
+                    curr_proj = None
+                    if patches_out:
+                        curr_proj = patches_out[0].detach().float().cpu().numpy()
                     try:
                         _log_chunk_surprise_step(
                             prev_chunk,
@@ -748,10 +773,15 @@ def run_episode(
                             cfg.log_chunk_surprise,
                             tracker=surprise_tracker,
                             bid_rho=cfg.bid_rho,
+                            prev_proj=prev_proj,
+                            curr_proj=curr_proj,
+                            num_images_in_input=cfg.num_images_in_input,
                         )
                     except Exception as surprise_ex:
                         log_message(f"[chunk-surprise] step {step} failed: {surprise_ex}", log_file)
                     prev_chunk = chunk_arr.copy()
+                    if curr_proj is not None:
+                        prev_proj = curr_proj
                     if chunk_viz is not None:
                         try:
                             proprio_now = get_mikasa_proprio(obs)
@@ -912,7 +942,7 @@ def run_episode(
     if surprise_tracker is not None:
         plot_path = surprise_tracker.end_episode()
         if plot_path is not None:
-            log_message(f"[chunk-surprise] L2+BID plot: {plot_path.figure}", log_file)
+            log_message(f"[chunk-surprise] L2+BID+VLM plot: {plot_path.figure}", log_file)
 
     episode_stats = {
         "steps": sim_steps,
@@ -1057,11 +1087,11 @@ def main(cfg: GenerateConfig) -> None:
             output_dir=surprise_root, bid_rho=cfg.bid_rho
         )
         log_message(
-            f"Chunk L2+BID plots dir: {surprise_root} (bid_rho={cfg.bid_rho})",
+            f"Chunk L2+BID+VLM plots dir: {surprise_root} (bid_rho={cfg.bid_rho})",
             log_file,
         )
         console.print(
-            f"  [bold cyan]L2+BID plots:[/] [dim]{surprise_root}/episode_XXX/epXXX_l2.png[/]"
+            f"  [bold cyan]L2+BID+VLM plots:[/] [dim]{surprise_root}/episode_XXX/epXXX_l2.png[/]"
         )
     console.print()
 

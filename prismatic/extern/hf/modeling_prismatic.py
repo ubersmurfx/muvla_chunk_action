@@ -1121,6 +1121,10 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
                 (input_ids, torch.unsqueeze(torch.Tensor([29871]).long(), dim=0).to(input_ids.device)), dim=1
             )
 
+        # Optional mutable sink for vision-only projected patches (before proprio/memory).
+        # Used by eval surprise metrics; does not change the normal return signature.
+        projected_patches_out = kwargs.pop("projected_patches_out", None)
+
         pixel_values = kwargs["pixel_values"]
         attention_mask = kwargs["attention_mask"]
 
@@ -1148,6 +1152,11 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
 
         # Process vision features
         projected_patch_embeddings = self._process_vision_features(pixel_values, language_embeddings, use_film)
+
+        # Capture vision-only projected patches (LLM-space visual tokens) before
+        # proprio / memory tokens are concatenated onto the prefix.
+        if projected_patches_out is not None:
+            projected_patches_out.append(projected_patch_embeddings.detach())
 
         # Add proprioceptive features if provided
         use_proprio = proprio_projector is not None and proprio is not None

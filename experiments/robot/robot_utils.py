@@ -109,6 +109,7 @@ def get_action(
     memory_state: Optional[Any] = None,
     use_memory_mask: bool = False,
     attention_mask_mode: str = "custom",
+    projected_patches_out: Optional[list] = None,
 ):
     """
     Query the model to get action predictions.
@@ -147,6 +148,7 @@ def get_action(
                 memory_state=memory_state,
                 use_memory_mask=use_memory_mask,
                 attention_mask_mode=attention_mask_mode,
+                projected_patches_out=projected_patches_out,
             )
         else:
             raise ValueError(f"Unsupported model family: {cfg.model_family}")
