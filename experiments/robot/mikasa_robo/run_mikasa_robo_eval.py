@@ -91,6 +91,12 @@ with contextlib.redirect_stdout(_startup_stdout):
         get_processor,
         get_proprio_projector,
     )
+    from experiments.robot.mikasa_robo.action_chunk_visualizer import (
+    ActionChunkVisualizer,
+    ChunkSurpriseTracker,
+    compute_chunk_overlap_metrics,
+    format_chunk_overlap_log,
+)
     from experiments.robot.robot_utils import (
         get_action,
         get_image_resize_size,
@@ -191,6 +197,17 @@ class GenerateConfig:
     # `./rollouts/<DATE_TIME>` for video).
     output_dir: Optional[str] = None
     local_log_dir: str = "./experiments/logs"
+
+    # Action-chunk trajectory dumps (integrated ΔEE + gripper).
+    # Off by default for long sweeps (100 trials × ~20 steps × 2 PNGs is heavy);
+    # enable with --visualize_action_chunks true.
+    visualize_action_chunks: bool = False
+    # If None and visualize_action_chunks=True:
+    #   <output_dir>/chunk_viz  or  ./chunk_viz/<DATE_TIME>/<env_id>
+    chunk_viz_dir: Optional[str] = None
+
+    # Log receding-horizon chunk overlap metric every step (see action_chunk_visualizer).
+    log_chunk_surprise: bool = True
 
     use_wandb: bool = False
     wandb_entity: str = "your-wandb-entity"
@@ -479,6 +496,33 @@ def process_action(action):
     return np.clip(action, -1.0, 1.0)
 
 
+def _actions_list_to_chunk(actions) -> np.ndarray:
+    return np.stack([np.asarray(a, dtype=np.float64) for a in actions], axis=0)
+
+
+def _log_chunk_surprise_step(
+    prev_chunk: Optional[np.ndarray],
+    chunk_arr: np.ndarray,
+    step: int,
+    log_file,
+    enabled: bool,
+    tracker: Optional[ChunkSurpriseTracker] = None,
+) -> None:
+    if not enabled and tracker is None:
+        return
+    if prev_chunk is None:
+        if enabled:
+            log_message(f"[chunk-surprise] step={step} (no previous chunk)", log_file)
+        if tracker is not None:
+            tracker.record(step, metrics=None)
+        return
+    metrics = compute_chunk_overlap_metrics(prev_chunk, chunk_arr)
+    if enabled:
+        log_message(format_chunk_overlap_log(step, metrics), log_file)
+    if tracker is not None:
+        tracker.record(step, metrics=metrics)
+
+
 def _env_reset_with_seed(env, seed: int):
     """Reset env using the most permissive seeding interface available.
 
@@ -512,6 +556,9 @@ def run_episode(
     debug_first_step: bool = False,
     progress: Optional[Progress] = None,
     step_task_id: Optional[int] = None,
+    chunk_viz: Optional[ActionChunkVisualizer] = None,
+    surprise_tracker: Optional[ChunkSurpriseTracker] = None,
+    episode_idx: int = 1,
 ):
     """Run a single evaluation episode.
 
@@ -563,6 +610,11 @@ def run_episode(
     scene_frames: list = []
     success_once = False
 
+    if chunk_viz is not None:
+        chunk_viz.begin_episode(episode_idx)
+    if surprise_tracker is not None:
+        surprise_tracker.begin_episode(episode_idx)
+
     # Reset the per-episode step bar (if the rich UI is driving us) so the
     # bar shows 0 / episode_timeout at the start of every episode.
     if progress is not None and step_task_id is not None:
@@ -589,6 +641,7 @@ def run_episode(
     # Track per-step mem-state delta to confirm memory is actually changing.
     mem_state_delta_l1_max = 0.0
     mem_state_delta_l1_min = float("inf")
+    prev_chunk: Optional[np.ndarray] = None
 
     try:
         for step in range(episode_timeout):
@@ -633,6 +686,29 @@ def run_episode(
                 assert len(actions) == NUM_ACTIONS_CHUNK, (
                     f"Expected chunk of length {NUM_ACTIONS_CHUNK}, got {len(actions)}"
                 )
+                chunk_arr = _actions_list_to_chunk(actions)
+                try:
+                    _log_chunk_surprise_step(
+                        prev_chunk,
+                        chunk_arr,
+                        step,
+                        log_file,
+                        cfg.log_chunk_surprise,
+                        tracker=surprise_tracker,
+                    )
+                except Exception as surprise_ex:
+                    log_message(f"[chunk-surprise] step {step} failed: {surprise_ex}", log_file)
+                prev_chunk = chunk_arr.copy()
+                if chunk_viz is not None:
+                    try:
+                        proprio_now = get_mikasa_proprio(obs)
+                        chunk_viz.add_step(
+                            step_idx=step,
+                            action_chunk=chunk_arr,
+                            origin=np.asarray(proprio_now)[:3],
+                        )
+                    except Exception as viz_ex:
+                        log_message(f"[chunk-viz] step {step} failed: {viz_ex}", log_file)
                 action = process_action(actions[0])
             else:
                 # Open-loop chunking: requery model when action queue is empty
@@ -658,6 +734,29 @@ def run_episode(
                             mem_state = new_mem
                     else:
                         actions = result
+                    chunk_arr = _actions_list_to_chunk(actions)
+                    try:
+                        _log_chunk_surprise_step(
+                            prev_chunk,
+                            chunk_arr,
+                            step,
+                            log_file,
+                            cfg.log_chunk_surprise,
+                            tracker=surprise_tracker,
+                        )
+                    except Exception as surprise_ex:
+                        log_message(f"[chunk-surprise] step {step} failed: {surprise_ex}", log_file)
+                    prev_chunk = chunk_arr.copy()
+                    if chunk_viz is not None:
+                        try:
+                            proprio_now = get_mikasa_proprio(obs)
+                            chunk_viz.add_step(
+                                step_idx=step,
+                                action_chunk=chunk_arr,
+                                origin=np.asarray(proprio_now)[:3],
+                            )
+                        except Exception as viz_ex:
+                            log_message(f"[chunk-viz] step {step} failed: {viz_ex}", log_file)
                     action_queue.extend(actions)
 
                 action = process_action(action_queue.popleft())
@@ -803,6 +902,13 @@ def run_episode(
             log_file,
         )
 
+    if chunk_viz is not None:
+        chunk_viz.end_episode()
+    if surprise_tracker is not None:
+        plot_path = surprise_tracker.end_episode()
+        if plot_path is not None:
+            log_message(f"[chunk-surprise] L2 plot: {plot_path.figure}", log_file)
+
     episode_stats = {
         "steps": sim_steps,
         "total_reward": total_reward,
@@ -895,6 +1001,7 @@ def main(cfg: GenerateConfig) -> None:
         f"Inference mode: {'receding-horizon' if cfg.receding_horizon else f'chunked ({cfg.num_open_loop_steps})'}",
         log_file,
     )
+    log_message(f"Chunk surprise logging: {cfg.log_chunk_surprise}", log_file)
 
     # ── Console: opening config panel ────────────────────────────────────
     console.print()
@@ -914,6 +1021,38 @@ def main(cfg: GenerateConfig) -> None:
         f"[dim](this run: {os.path.basename(local_log_filepath)})[/]"
     )
     console.print(f"  [bold cyan]Videos:[/] [dim]{composed_video_dir}/episode_<N>_{cfg.env_id}_<success|failure>.mp4[/]")
+
+    chunk_viz = None
+    if cfg.visualize_action_chunks:
+        if cfg.chunk_viz_dir is not None:
+            chunk_viz_root = cfg.chunk_viz_dir
+        elif cfg.output_dir is not None:
+            chunk_viz_root = os.path.join(cfg.output_dir, "chunk_viz")
+        else:
+            chunk_viz_root = os.path.join("./chunk_viz", DATE_TIME, cfg.env_id)
+        chunk_viz = ActionChunkVisualizer(
+            output_dir=chunk_viz_root,
+            executed_only_first=bool(cfg.receding_horizon),
+        )
+        log_message(f"Action-chunk viz dir: {chunk_viz_root}", log_file)
+        console.print(
+            f"  [bold cyan]Chunks:[/] [dim]{chunk_viz_root}/episode_XXX/"
+            f"epXXX_stepYYYY_traj{{3d,2d}}.png + epXXX_full_episode.png[/]"
+        )
+
+    surprise_tracker = None
+    if cfg.log_chunk_surprise:
+        if cfg.chunk_viz_dir is not None:
+            surprise_root = os.path.join(cfg.chunk_viz_dir, "l2_metrics")
+        elif cfg.output_dir is not None:
+            surprise_root = os.path.join(cfg.output_dir, "chunk_surprise")
+        else:
+            surprise_root = os.path.join("./chunk_surprise", DATE_TIME, cfg.env_id)
+        surprise_tracker = ChunkSurpriseTracker(output_dir=surprise_root)
+        log_message(f"Chunk L2 plots dir: {surprise_root}", log_file)
+        console.print(
+            f"  [bold cyan]L2 plots:[/] [dim]{surprise_root}/episode_XXX/epXXX_l2.png[/]"
+        )
     console.print()
 
     # Load model + heads + memory module under a status spinner so the user
@@ -1019,6 +1158,9 @@ def main(cfg: GenerateConfig) -> None:
                 memory_module=memory_module,
                 log_file=log_file,
                 episode_seed=episode_seed,
+                chunk_viz=chunk_viz,
+                surprise_tracker=surprise_tracker,
+                episode_idx=trial_idx + 1,
                 debug_first_step=(trial_idx == 0),
                 progress=progress,
                 step_task_id=step_task_id,
