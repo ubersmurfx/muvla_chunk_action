@@ -208,6 +208,8 @@ class GenerateConfig:
 
     # Log receding-horizon chunk overlap metric every step (see action_chunk_visualizer).
     log_chunk_surprise: bool = True
+    # BID backward-coherence decay rho (Liu et al.); nearer horizon steps weigh more.
+    bid_rho: float = 0.5
 
     use_wandb: bool = False
     wandb_entity: str = "your-wandb-entity"
@@ -507,6 +509,7 @@ def _log_chunk_surprise_step(
     log_file,
     enabled: bool,
     tracker: Optional[ChunkSurpriseTracker] = None,
+    bid_rho: float = 0.5,
 ) -> None:
     if not enabled and tracker is None:
         return
@@ -516,7 +519,7 @@ def _log_chunk_surprise_step(
         if tracker is not None:
             tracker.record(step, metrics=None)
         return
-    metrics = compute_chunk_overlap_metrics(prev_chunk, chunk_arr)
+    metrics = compute_chunk_overlap_metrics(prev_chunk, chunk_arr, rho=bid_rho)
     if enabled:
         log_message(format_chunk_overlap_log(step, metrics), log_file)
     if tracker is not None:
@@ -695,6 +698,7 @@ def run_episode(
                         log_file,
                         cfg.log_chunk_surprise,
                         tracker=surprise_tracker,
+                        bid_rho=cfg.bid_rho,
                     )
                 except Exception as surprise_ex:
                     log_message(f"[chunk-surprise] step {step} failed: {surprise_ex}", log_file)
@@ -743,6 +747,7 @@ def run_episode(
                             log_file,
                             cfg.log_chunk_surprise,
                             tracker=surprise_tracker,
+                            bid_rho=cfg.bid_rho,
                         )
                     except Exception as surprise_ex:
                         log_message(f"[chunk-surprise] step {step} failed: {surprise_ex}", log_file)
@@ -907,7 +912,7 @@ def run_episode(
     if surprise_tracker is not None:
         plot_path = surprise_tracker.end_episode()
         if plot_path is not None:
-            log_message(f"[chunk-surprise] L2 plot: {plot_path.figure}", log_file)
+            log_message(f"[chunk-surprise] L2+BID plot: {plot_path.figure}", log_file)
 
     episode_stats = {
         "steps": sim_steps,
@@ -1048,10 +1053,15 @@ def main(cfg: GenerateConfig) -> None:
             surprise_root = os.path.join(cfg.output_dir, "chunk_surprise")
         else:
             surprise_root = os.path.join("./chunk_surprise", DATE_TIME, cfg.env_id)
-        surprise_tracker = ChunkSurpriseTracker(output_dir=surprise_root)
-        log_message(f"Chunk L2 plots dir: {surprise_root}", log_file)
+        surprise_tracker = ChunkSurpriseTracker(
+            output_dir=surprise_root, bid_rho=cfg.bid_rho
+        )
+        log_message(
+            f"Chunk L2+BID plots dir: {surprise_root} (bid_rho={cfg.bid_rho})",
+            log_file,
+        )
         console.print(
-            f"  [bold cyan]L2 plots:[/] [dim]{surprise_root}/episode_XXX/epXXX_l2.png[/]"
+            f"  [bold cyan]L2+BID plots:[/] [dim]{surprise_root}/episode_XXX/epXXX_l2.png[/]"
         )
     console.print()
 
