@@ -28,6 +28,8 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")   # suppress fork warni
 os.environ.setdefault("ABSL_LOGGING_VERBOSITY", "0")
 
 import contextlib
+import csv
+import json
 import io
 import logging
 import warnings
@@ -44,7 +46,7 @@ for _noisy in ("transformers", "tensorflow", "absl", "h5py", "matplotlib", "PIL"
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import draccus
 import numpy as np
@@ -92,12 +94,13 @@ with contextlib.redirect_stdout(_startup_stdout):
         get_proprio_projector,
     )
     from experiments.robot.mikasa_robo.action_chunk_visualizer import (
-    ActionChunkVisualizer,
-    ChunkSurpriseTracker,
-    compute_chunk_overlap_metrics,
-    compute_vlm_patch_surprise,
-    format_chunk_overlap_log,
-)
+        ActionChunkVisualizer,
+        ChunkSurpriseTracker,
+        compute_chunk_overlap_metrics,
+        compute_vlm_patch_surprise,
+        format_chunk_overlap_log,
+    )
+    from experiments.robot.mikasa_robo.episode_dataset_exporter import EpisodeDatasetWriter
     from experiments.robot.robot_utils import (
         get_action,
         get_image_resize_size,
@@ -211,6 +214,13 @@ class GenerateConfig:
     log_chunk_surprise: bool = True
     # BID backward-coherence decay rho (Liu et al.); nearer horizon steps weigh more.
     bid_rho: float = 0.5
+
+    # Export a step-level dataset for later surprise/event analysis.
+    # Writes steps.csv + steps.jsonl + episodes.csv + metadata.json.
+    export_episode_dataset: bool = False
+    # If None:
+    #   <output_dir>/dataset  or  ./episode_datasets/<DATE_TIME>/<env_id>
+    dataset_dir: Optional[str] = None
 
     use_wandb: bool = False
     wandb_entity: str = "your-wandb-entity"
@@ -514,9 +524,9 @@ def _log_chunk_surprise_step(
     prev_proj: Optional[np.ndarray] = None,
     curr_proj: Optional[np.ndarray] = None,
     num_images_in_input: int = 2,
-) -> None:
+):
     if not enabled and tracker is None:
-        return
+        return None, None
     vlm = None
     if prev_proj is not None and curr_proj is not None:
         vlm = compute_vlm_patch_surprise(
@@ -527,12 +537,13 @@ def _log_chunk_surprise_step(
             log_message(f"[chunk-surprise] step={step} (no previous chunk)", log_file)
         if tracker is not None:
             tracker.record(step, metrics=None, vlm=None)
-        return
+        return None, None
     metrics = compute_chunk_overlap_metrics(prev_chunk, chunk_arr, rho=bid_rho)
     if enabled:
         log_message(format_chunk_overlap_log(step, metrics, vlm=vlm), log_file)
     if tracker is not None:
         tracker.record(step, metrics=metrics, vlm=vlm)
+    return metrics, vlm
 
 
 def _env_reset_with_seed(env, seed: int):
@@ -570,6 +581,7 @@ def run_episode(
     step_task_id: Optional[int] = None,
     chunk_viz: Optional[ActionChunkVisualizer] = None,
     surprise_tracker: Optional[ChunkSurpriseTracker] = None,
+    dataset_writer: Optional[EpisodeDatasetWriter] = None,
     episode_idx: int = 1,
 ):
     """Run a single evaluation episode.
@@ -705,8 +717,10 @@ def run_episode(
                 curr_proj = None
                 if patches_out:
                     curr_proj = patches_out[0].detach().float().cpu().numpy()
+                surprise_metrics = None
+                vlm_metrics = None
                 try:
-                    _log_chunk_surprise_step(
+                    surprise_metrics, vlm_metrics = _log_chunk_surprise_step(
                         prev_chunk,
                         chunk_arr,
                         step,
@@ -764,8 +778,10 @@ def run_episode(
                     curr_proj = None
                     if patches_out:
                         curr_proj = patches_out[0].detach().float().cpu().numpy()
+                    surprise_metrics = None
+                    vlm_metrics = None
                     try:
-                        _log_chunk_surprise_step(
+                        surprise_metrics, vlm_metrics = _log_chunk_surprise_step(
                             prev_chunk,
                             chunk_arr,
                             step,
@@ -885,20 +901,53 @@ def run_episode(
             wrist_frames.append(wrist_image)
             scene_frames.append(render_scene_frame(env))
 
-            # Check success
+            success_now = False
             if "success" in info:
                 s = info["success"]
                 if torch.is_tensor(s):
                     s = s.cpu().numpy()
                 s = np.asarray(s)
-                if s.any():
+                success_now = bool(s.any())
+                if success_now:
                     success_once = True
-                    break  # early exit on first success
 
-            # Check if episode is done
             term = terminated.cpu().numpy() if torch.is_tensor(terminated) else np.asarray(terminated)
             trunc = truncated.cpu().numpy() if torch.is_tensor(truncated) else np.asarray(truncated)
-            if np.logical_or(term, trunc).any():
+            term_any = bool(np.asarray(term).any())
+            trunc_any = bool(np.asarray(trunc).any())
+
+            if dataset_writer is not None:
+                mem_delta_step = None
+                if cfg.use_memory and mem_state is not None and mem_input is not None:
+                    try:
+                        mem_delta_step = float((mem_state.float() - mem_input.float()).abs().mean().item())
+                    except Exception:
+                        mem_delta_step = None
+                dataset_writer.record_step(
+                    env_id=cfg.env_id,
+                    episode_idx=episode_idx,
+                    episode_seed=episode_seed if episode_seed is not None else -1,
+                    step=step,
+                    reward=float(r.sum()),
+                    total_reward=float(total_reward),
+                    terminated=term_any,
+                    truncated=trunc_any,
+                    success_now=success_now,
+                    success_once_so_far=success_once,
+                    language_instruction=language_instruction,
+                    action=np.asarray(action),
+                    info=info,
+                    chunk_metrics=surprise_metrics,
+                    vlm_metrics=vlm_metrics,
+                    mem_delta_l1=mem_delta_step,
+                    action_chunk=chunk_arr,
+                )
+
+            if success_now:
+                break  # early exit on first success
+
+            # Check if episode is done
+            if term_any or trunc_any:
                 break
 
     except Exception as e:
@@ -1022,7 +1071,13 @@ def main(cfg: GenerateConfig) -> None:
     set_seed_everywhere(cfg.seed)
 
     # Set up file logging (the per-run text log captures the full transcript).
-    log_file, local_log_filepath, run_id = setup_logging(cfg)
+    from experiments.robot.mikasa_robo.eval_logging import EvalLogger
+    logger = EvalLogger(cfg)
+    log_file = logger.log_file
+    local_log_filepath = logger.local_log_filepath
+    run_id = logger.run_id
+    globals()['log_message'] = logger.log_message
+
     log_message(f"Run ID: {run_id}", log_file)
     log_message(f"Environment: {cfg.env_id}", log_file)
     log_message(f"Checkpoint: {cfg.pretrained_checkpoint}", log_file)
@@ -1092,6 +1147,20 @@ def main(cfg: GenerateConfig) -> None:
         )
         console.print(
             f"  [bold cyan]L2+BID+VLM plots:[/] [dim]{surprise_root}/episode_XXX/epXXX_l2.png[/]"
+        )
+
+    dataset_writer = None
+    if cfg.export_episode_dataset:
+        if cfg.dataset_dir is not None:
+            dataset_root = cfg.dataset_dir
+        elif cfg.output_dir is not None:
+            dataset_root = os.path.join(cfg.output_dir, "dataset")
+        else:
+            dataset_root = os.path.join("./episode_datasets", DATE_TIME, cfg.env_id)
+        dataset_writer = EpisodeDatasetWriter(dataset_root, cfg)
+        log_message(f"Episode dataset dir: {dataset_root}", log_file)
+        console.print(
+            f"  [bold cyan]Dataset:[/] [dim]{dataset_root}/steps.csv + steps.jsonl + episodes.csv[/]"
         )
     console.print()
 
@@ -1200,6 +1269,7 @@ def main(cfg: GenerateConfig) -> None:
                 episode_seed=episode_seed,
                 chunk_viz=chunk_viz,
                 surprise_tracker=surprise_tracker,
+                dataset_writer=dataset_writer,
                 episode_idx=trial_idx + 1,
                 debug_first_step=(trial_idx == 0),
                 progress=progress,
@@ -1235,6 +1305,16 @@ def main(cfg: GenerateConfig) -> None:
                     f"WARNING: failed to save composed video for episode "
                     f"{total_episodes}: {e}",
                     log_file,
+                )
+
+            if dataset_writer is not None:
+                dataset_writer.record_episode(
+                    env_id=cfg.env_id,
+                    episode_idx=total_episodes,
+                    episode_seed=episode_seed,
+                    success_once=success_once,
+                    ep_stats=ep_stats,
+                    video_path=composed_path,
                 )
 
             running_mean = total_successes / total_episodes
