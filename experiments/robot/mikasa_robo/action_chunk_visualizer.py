@@ -118,6 +118,44 @@ class VlmPatchSurpriseMetrics:
     num_images: int
 
 
+@dataclass
+class DualForwardChunkMetrics:
+    """Same-step disagreement between memory and no-memory action chunks.
+
+    Both chunks are predicted from the identical observation; only the MEM
+    tokens / mask differ. Useful as an ablation of how much memory changes
+    the plan at each timestep.
+    """
+
+    dual_l2_mean: float
+    dual_l2_max: float
+    dual_l2_exec: float
+    dual_xyz_mean: float
+    dual_grip_mean: float
+
+
+def compute_dual_chunk_l2(
+    chunk_mem: ArrayLike,
+    chunk_nomem: ArrayLike,
+) -> DualForwardChunkMetrics:
+    """L2 between mem and no-mem chunks at the same observation."""
+    a = _as_chunk(chunk_mem)
+    b = _as_chunk(chunk_nomem)
+    if a.shape != b.shape:
+        raise ValueError(f"dual chunk shape mismatch: {a.shape} vs {b.shape}")
+    diffs = a - b
+    l2s = np.linalg.norm(diffs, axis=1)
+    xyzs = np.linalg.norm(diffs[:, :3], axis=1)
+    grips = np.abs(diffs[:, 6])
+    return DualForwardChunkMetrics(
+        dual_l2_mean=float(l2s.mean()),
+        dual_l2_max=float(l2s.max()),
+        dual_l2_exec=float(l2s[0]),
+        dual_xyz_mean=float(xyzs.mean()),
+        dual_grip_mean=float(grips.mean()),
+    )
+
+
 def compute_chunk_overlap_metrics(
     prev_chunk: ArrayLike,
     curr_chunk: ArrayLike,
@@ -214,6 +252,8 @@ def format_chunk_overlap_log(
     step: int,
     metrics: ChunkOverlapMetrics,
     vlm: Optional[VlmPatchSurpriseMetrics] = None,
+    metrics_nomem: Optional[ChunkOverlapMetrics] = None,
+    dual: Optional[DualForwardChunkMetrics] = None,
 ) -> str:
     msg = (
         f"[chunk-surprise] step={step} "
@@ -227,6 +267,17 @@ def format_chunk_overlap_log(
         f"bid_lb_grip={metrics.bid_lb_grip:.6f} "
         f"bid_rho={metrics.bid_rho:.2f}"
     )
+    if metrics_nomem is not None:
+        msg += (
+            f" | nomem overlap_l2_mean={metrics_nomem.overlap_l2_mean:.6f} "
+            f"bid_lb={metrics_nomem.bid_lb:.6f} "
+            f"exec_l2={metrics_nomem.exec_l2:.6f}"
+        )
+    if dual is not None:
+        msg += (
+            f" | dual_l2_mean={dual.dual_l2_mean:.6f} "
+            f"dual_l2_exec={dual.dual_l2_exec:.6f}"
+        )
     if vlm is not None:
         msg += (
             f" vlm_l2_all={vlm.vlm_l2_all:.6f} "
@@ -243,12 +294,129 @@ class EpisodeL2PlotPath:
     csv_path: Path
 
 
+def _append_optional_metric_lists(
+    metrics: Optional[ChunkOverlapMetrics],
+    lists: dict[str, list[float]],
+) -> None:
+    nan = float("nan")
+    if metrics is None:
+        lists["l2_mean"].append(nan)
+        lists["l2_max"].append(nan)
+        lists["xyz_mean"].append(nan)
+        lists["grip_mean"].append(nan)
+        lists["exec_l2"].append(nan)
+        lists["bid_lb"].append(nan)
+        lists["bid_lb_xyz"].append(nan)
+        lists["bid_lb_grip"].append(nan)
+    else:
+        lists["l2_mean"].append(float(metrics.overlap_l2_mean))
+        lists["l2_max"].append(float(metrics.overlap_l2_max))
+        lists["xyz_mean"].append(float(metrics.overlap_xyz_mean))
+        lists["grip_mean"].append(float(metrics.overlap_grip_mean))
+        lists["exec_l2"].append(float(metrics.exec_l2))
+        lists["bid_lb"].append(float(metrics.bid_lb))
+        lists["bid_lb_xyz"].append(float(metrics.bid_lb_xyz))
+        lists["bid_lb_grip"].append(float(metrics.bid_lb_grip))
+
+
+def _to_uint8_rgb_frame(frame: ArrayLike) -> np.ndarray:
+    """Normalize an RGB frame to contiguous uint8 (H, W, 3)."""
+    x = np.asarray(frame)
+    if x.ndim == 4:
+        x = x[0]
+    if x.ndim != 3 or x.shape[-1] not in (3, 4):
+        raise ValueError(f"expected RGB frame (H, W, 3), got {x.shape}")
+    if x.shape[-1] == 4:
+        x = x[..., :3]
+    if x.dtype == np.uint8:
+        return np.ascontiguousarray(x)
+    x = x.astype(np.float32, copy=False)
+    max_val = float(np.nanmax(x)) if x.size else 0.0
+    if max_val <= 1.0 + 1e-5:
+        x = x * 255.0
+    return np.clip(x, 0.0, 255.0).astype(np.uint8, copy=False)
+
+
+def build_square_thumbs(
+    frames: Sequence[ArrayLike],
+    *,
+    size: int = 40,
+) -> list[np.ndarray]:
+    """Center-crop each frame to a square and resize to ``size x size``."""
+    if not frames:
+        return []
+    size = max(8, int(size))
+    thumbs: list[np.ndarray] = []
+    for fr in frames:
+        if fr is None:
+            continue
+        img = _to_uint8_rgb_frame(fr)
+        h, w = img.shape[:2]
+        if h < 1 or w < 1:
+            continue
+        side = min(h, w)
+        y0 = (h - side) // 2
+        x0 = (w - side) // 2
+        crop = img[y0 : y0 + side, x0 : x0 + side]
+        try:
+            import cv2
+
+            thumb = cv2.resize(crop, (size, size), interpolation=cv2.INTER_AREA)
+        except Exception:
+            ys = (np.linspace(0, side - 1, size)).astype(np.int64)
+            xs = (np.linspace(0, side - 1, size)).astype(np.int64)
+            thumb = crop[ys][:, xs]
+        thumbs.append(np.ascontiguousarray(thumb))
+    return thumbs
+
+
+def build_step_frame_strip(
+    frames: Sequence[ArrayLike],
+    *,
+    thumb_h: int = 40,
+) -> Optional[np.ndarray]:
+    """Horizontal strip of square per-step thumbnails: (S, N * S, 3)."""
+    thumbs = build_square_thumbs(frames, size=thumb_h)
+    if not thumbs:
+        return None
+    return np.concatenate(thumbs, axis=1)
+
+
+def select_frames_for_steps(
+    sim_frames: Sequence[ArrayLike],
+    steps: Sequence[int],
+) -> list[np.ndarray]:
+    """Pick one frame per recorded surprise step.
+
+    Prefer ``sim_frames[step]`` when the list is indexed by simulator step;
+    if lengths match exactly, zip 1:1.
+    """
+    if not sim_frames:
+        return []
+    n = len(sim_frames)
+    out: list[np.ndarray] = []
+    if n == len(steps):
+        for fr in sim_frames:
+            out.append(_to_uint8_rgb_frame(fr))
+        return out
+    for s in steps:
+        idx = int(s)
+        if 0 <= idx < n:
+            out.append(_to_uint8_rgb_frame(sim_frames[idx]))
+        elif idx >= n:
+            out.append(_to_uint8_rgb_frame(sim_frames[-1]))
+        else:
+            out.append(_to_uint8_rgb_frame(sim_frames[0]))
+    return out
+
+
 class ChunkSurpriseTracker:
     """Collect per-step chunk + VLM metrics and plot one figure per episode.
 
     Metrics:
       - overlap L2 / BID L_B on action chunks (RH overlap)
       - vlm_l2_{all,top,wrist} on projected vision patches
+      - optional dual-forward (mem vs no-mem) overlays + same-step dual L2
     Step 0 has no previous step → NaN.
     """
 
@@ -258,72 +426,88 @@ class ChunkSurpriseTracker:
         *,
         dpi: int = 120,
         bid_rho: float = 0.5,
+        dual_memory: bool = False,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.dpi = dpi
         self.bid_rho = float(bid_rho)
+        self.dual_memory = bool(dual_memory)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self._episode_idx: Optional[int] = None
         self._ep_dir: Optional[Path] = None
         self._steps: list[int] = []
-        self._l2_mean: list[float] = []
-        self._l2_max: list[float] = []
-        self._xyz_mean: list[float] = []
-        self._grip_mean: list[float] = []
-        self._exec_l2: list[float] = []
-        self._bid_lb: list[float] = []
-        self._bid_lb_xyz: list[float] = []
-        self._bid_lb_grip: list[float] = []
+        self._mem: dict[str, list[float]] = {}
+        self._nomem: dict[str, list[float]] = {}
+        self._dual_l2_mean: list[float] = []
+        self._dual_l2_max: list[float] = []
+        self._dual_l2_exec: list[float] = []
+        self._dual_xyz_mean: list[float] = []
+        self._dual_grip_mean: list[float] = []
         self._vlm_all: list[float] = []
         self._vlm_top: list[float] = []
         self._vlm_wrist: list[float] = []
         self._plot_paths: list[EpisodeL2PlotPath] = []
+        self._reset_series()
+
+    @staticmethod
+    def _empty_metric_lists() -> dict[str, list[float]]:
+        return {
+            "l2_mean": [],
+            "l2_max": [],
+            "xyz_mean": [],
+            "grip_mean": [],
+            "exec_l2": [],
+            "bid_lb": [],
+            "bid_lb_xyz": [],
+            "bid_lb_grip": [],
+        }
+
+    def _reset_series(self) -> None:
+        self._steps = []
+        self._mem = self._empty_metric_lists()
+        self._nomem = self._empty_metric_lists()
+        self._dual_l2_mean = []
+        self._dual_l2_max = []
+        self._dual_l2_exec = []
+        self._dual_xyz_mean = []
+        self._dual_grip_mean = []
+        self._vlm_all = []
+        self._vlm_top = []
+        self._vlm_wrist = []
 
     def begin_episode(self, episode_idx: int) -> None:
         self._episode_idx = int(episode_idx)
         self._ep_dir = self.output_dir / f"episode_{self._episode_idx:03d}"
         self._ep_dir.mkdir(parents=True, exist_ok=True)
-        self._steps = []
-        self._l2_mean = []
-        self._l2_max = []
-        self._xyz_mean = []
-        self._grip_mean = []
-        self._exec_l2 = []
-        self._bid_lb = []
-        self._bid_lb_xyz = []
-        self._bid_lb_grip = []
-        self._vlm_all = []
-        self._vlm_top = []
-        self._vlm_wrist = []
+        self._reset_series()
 
     def record(
         self,
         step_idx: int,
         metrics: Optional[ChunkOverlapMetrics] = None,
         vlm: Optional[VlmPatchSurpriseMetrics] = None,
+        metrics_nomem: Optional[ChunkOverlapMetrics] = None,
+        dual: Optional[DualForwardChunkMetrics] = None,
     ) -> None:
         if self._episode_idx is None:
             raise RuntimeError("call begin_episode() before record()")
         self._steps.append(int(step_idx))
         nan = float("nan")
-        if metrics is None:
-            self._l2_mean.append(nan)
-            self._l2_max.append(nan)
-            self._xyz_mean.append(nan)
-            self._grip_mean.append(nan)
-            self._exec_l2.append(nan)
-            self._bid_lb.append(nan)
-            self._bid_lb_xyz.append(nan)
-            self._bid_lb_grip.append(nan)
-        else:
-            self._l2_mean.append(float(metrics.overlap_l2_mean))
-            self._l2_max.append(float(metrics.overlap_l2_max))
-            self._xyz_mean.append(float(metrics.overlap_xyz_mean))
-            self._grip_mean.append(float(metrics.overlap_grip_mean))
-            self._exec_l2.append(float(metrics.exec_l2))
-            self._bid_lb.append(float(metrics.bid_lb))
-            self._bid_lb_xyz.append(float(metrics.bid_lb_xyz))
-            self._bid_lb_grip.append(float(metrics.bid_lb_grip))
+        _append_optional_metric_lists(metrics, self._mem)
+        if self.dual_memory:
+            _append_optional_metric_lists(metrics_nomem, self._nomem)
+            if dual is None:
+                self._dual_l2_mean.append(nan)
+                self._dual_l2_max.append(nan)
+                self._dual_l2_exec.append(nan)
+                self._dual_xyz_mean.append(nan)
+                self._dual_grip_mean.append(nan)
+            else:
+                self._dual_l2_mean.append(float(dual.dual_l2_mean))
+                self._dual_l2_max.append(float(dual.dual_l2_max))
+                self._dual_l2_exec.append(float(dual.dual_l2_exec))
+                self._dual_xyz_mean.append(float(dual.dual_xyz_mean))
+                self._dual_grip_mean.append(float(dual.dual_grip_mean))
         if vlm is None:
             self._vlm_all.append(nan)
             self._vlm_top.append(nan)
@@ -333,7 +517,12 @@ class ChunkSurpriseTracker:
             self._vlm_top.append(float(vlm.vlm_l2_top))
             self._vlm_wrist.append(float(vlm.vlm_l2_wrist))
 
-    def end_episode(self) -> Optional[EpisodeL2PlotPath]:
+    def end_episode(
+        self,
+        sim_frames: Optional[Sequence[ArrayLike]] = None,
+        *,
+        frame_thumb_h: int = 36,
+    ) -> Optional[EpisodeL2PlotPath]:
         if self._episode_idx is None or self._ep_dir is None or not self._steps:
             self._episode_idx = None
             self._ep_dir = None
@@ -343,57 +532,239 @@ class ChunkSurpriseTracker:
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
+        from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 
         steps = np.asarray(self._steps, dtype=np.int64)
-        l2_mean = np.asarray(self._l2_mean, dtype=np.float64)
-        l2_max = np.asarray(self._l2_max, dtype=np.float64)
-        xyz_mean = np.asarray(self._xyz_mean, dtype=np.float64)
-        grip_mean = np.asarray(self._grip_mean, dtype=np.float64)
-        exec_l2 = np.asarray(self._exec_l2, dtype=np.float64)
-        bid_lb = np.asarray(self._bid_lb, dtype=np.float64)
-        bid_lb_xyz = np.asarray(self._bid_lb_xyz, dtype=np.float64)
-        bid_lb_grip = np.asarray(self._bid_lb_grip, dtype=np.float64)
+        l2_mean = np.asarray(self._mem["l2_mean"], dtype=np.float64)
+        l2_max = np.asarray(self._mem["l2_max"], dtype=np.float64)
+        xyz_mean = np.asarray(self._mem["xyz_mean"], dtype=np.float64)
+        grip_mean = np.asarray(self._mem["grip_mean"], dtype=np.float64)
+        exec_l2 = np.asarray(self._mem["exec_l2"], dtype=np.float64)
+        bid_lb = np.asarray(self._mem["bid_lb"], dtype=np.float64)
+        bid_lb_xyz = np.asarray(self._mem["bid_lb_xyz"], dtype=np.float64)
+        bid_lb_grip = np.asarray(self._mem["bid_lb_grip"], dtype=np.float64)
         vlm_all = np.asarray(self._vlm_all, dtype=np.float64)
         vlm_top = np.asarray(self._vlm_top, dtype=np.float64)
         vlm_wrist = np.asarray(self._vlm_wrist, dtype=np.float64)
 
-        fig, axes = plt.subplots(4, 1, figsize=(10, 11.5), sharex=True)
-        ax0, ax1, ax2, ax3 = axes
+        dual = self.dual_memory
+        step_frames: list[np.ndarray] = []
+        if sim_frames:
+            try:
+                step_frames = select_frames_for_steps(sim_frames, list(steps))
+            except Exception:
+                step_frames = []
+        thumbs = build_square_thumbs(step_frames, size=frame_thumb_h) if step_frames else []
+        has_strip = bool(thumbs) and len(thumbs) == len(steps)
 
-        ax0.plot(steps, l2_mean, "-o", color="C0", markersize=5, linewidth=2, label="full L2 mean (7D)")
-        ax0.plot(steps, xyz_mean, "-s", color="C3", markersize=4, linewidth=2, label="xyz L2 mean")
-        ax0.plot(steps, l2_max, "--", color="C1", alpha=0.6, linewidth=1.2, label="full L2 max")
-        ax0.plot(steps, exec_l2, ":", color="C2", alpha=0.8, linewidth=1.5, label="exec L2 (chunk[0])")
+        if dual:
+            nm_l2 = np.asarray(self._nomem["l2_mean"], dtype=np.float64)
+            nm_xyz = np.asarray(self._nomem["xyz_mean"], dtype=np.float64)
+            nm_exec = np.asarray(self._nomem["exec_l2"], dtype=np.float64)
+            nm_bid = np.asarray(self._nomem["bid_lb"], dtype=np.float64)
+            nm_bid_xyz = np.asarray(self._nomem["bid_lb_xyz"], dtype=np.float64)
+            nm_grip = np.asarray(self._nomem["grip_mean"], dtype=np.float64)
+            nm_bid_grip = np.asarray(self._nomem["bid_lb_grip"], dtype=np.float64)
+            dual_l2 = np.asarray(self._dual_l2_mean, dtype=np.float64)
+            dual_exec = np.asarray(self._dual_l2_exec, dtype=np.float64)
+            dual_xyz = np.asarray(self._dual_xyz_mean, dtype=np.float64)
+            dual_grip = np.asarray(self._dual_grip_mean, dtype=np.float64)
+            dual_l2_max = np.asarray(self._dual_l2_max, dtype=np.float64)
+            n_metric = 5
+            height_ratios = [1.0, 1.0, 1.0, 1.0, 1.0]
+            figsize = (12.0, 14.0)
+        else:
+            n_metric = 4
+            height_ratios = [1.0, 1.0, 1.0, 1.0]
+            figsize = (12.0, 11.5)
+
+        n_panels = n_metric + (1 if has_strip else 0)
+        if has_strip:
+            height_ratios = list(height_ratios) + [0.45]
+            figsize = (figsize[0], figsize[1] + 1.1)
+
+        fig, axes = plt.subplots(
+            n_panels,
+            1,
+            figsize=figsize,
+            sharex=True,
+            gridspec_kw={"height_ratios": height_ratios, "hspace": 0.08},
+        )
+        if n_panels == 1:
+            axes = [axes]
+        ax0, ax1, ax2, ax3 = axes[0], axes[1], axes[2], axes[3]
+        ax4 = axes[4] if dual else None
+        ax_img = axes[-1] if has_strip else None
+
+        mem_lbl = "mem " if dual else ""
+        ax0.plot(
+            steps, l2_mean, "-o", color="C0", markersize=5, linewidth=2,
+            label=f"{mem_lbl}full L2 mean (7D)",
+        )
+        ax0.plot(
+            steps, xyz_mean, "-s", color="C3", markersize=4, linewidth=2,
+            label=f"{mem_lbl}xyz L2 mean",
+        )
+        if not dual:
+            ax0.plot(steps, l2_max, "--", color="C1", alpha=0.6, linewidth=1.2, label="full L2 max")
+            ax0.plot(steps, exec_l2, ":", color="C2", alpha=0.8, linewidth=1.5, label="exec L2 (chunk[0])")
+        else:
+            ax0.plot(
+                steps, nm_l2, "--o", color="C0", markersize=4, linewidth=1.6, alpha=0.75,
+                label="no-mem full L2 mean",
+            )
+            ax0.plot(
+                steps, nm_xyz, "--s", color="C3", markersize=3, linewidth=1.4, alpha=0.75,
+                label="no-mem xyz L2 mean",
+            )
+            ax0.plot(
+                steps, exec_l2, ":", color="C2", alpha=0.85, linewidth=1.5,
+                label="mem exec L2",
+            )
+            ax0.plot(
+                steps, nm_exec, ":", color="C8", alpha=0.85, linewidth=1.5,
+                label="no-mem exec L2",
+            )
+        title_extra = " · mem vs no-mem" if dual else ""
         ax0.set_ylabel("L2")
         ax0.set_title(
-            f"Episode {self._episode_idx} — L2 + BID + VLM projected patches  "
+            f"Episode {self._episode_idx} — L2 + BID + VLM{title_extra}  "
             f"(T={len(steps)} frames, ρ={self.bid_rho:g})"
         )
         ax0.grid(True, alpha=0.3)
-        ax0.legend(loc="upper right", fontsize=8)
+        ax0.legend(loc="upper right", fontsize=7)
 
-        ax1.plot(steps, bid_lb, "-o", color="C0", markersize=5, linewidth=2, label=r"BID $\mathcal{L}_B$ (7D)")
-        ax1.plot(steps, bid_lb_xyz, "-s", color="C3", markersize=4, linewidth=2, label=r"BID $\mathcal{L}_B$ xyz")
+        ax1.plot(
+            steps, bid_lb, "-o", color="C0", markersize=5, linewidth=2,
+            label=rf"{mem_lbl}BID $\mathcal{{L}}_B$ (7D)",
+        )
+        ax1.plot(
+            steps, bid_lb_xyz, "-s", color="C3", markersize=4, linewidth=2,
+            label=rf"{mem_lbl}BID $\mathcal{{L}}_B$ xyz",
+        )
+        if dual:
+            ax1.plot(
+                steps, nm_bid, "--o", color="C0", markersize=4, linewidth=1.6, alpha=0.75,
+                label=r"no-mem BID $\mathcal{L}_B$",
+            )
+            ax1.plot(
+                steps, nm_bid_xyz, "--s", color="C3", markersize=3, linewidth=1.4, alpha=0.75,
+                label=r"no-mem BID $\mathcal{L}_B$ xyz",
+            )
         ax1.set_ylabel(r"BID $\mathcal{L}_B$")
         ax1.grid(True, alpha=0.3)
-        ax1.legend(loc="upper right", fontsize=8)
+        ax1.legend(loc="upper right", fontsize=7)
 
-        ax2.plot(steps, vlm_all, "-o", color="C0", markersize=5, linewidth=2, label="VLM L2 all")
-        ax2.plot(steps, vlm_top, "-s", color="C3", markersize=4, linewidth=2, label="VLM L2 top")
-        ax2.plot(steps, vlm_wrist, "-^", color="C2", markersize=4, linewidth=1.5, label="VLM L2 wrist")
-        ax2.set_ylabel("VLM patch L2")
-        ax2.grid(True, alpha=0.3)
-        ax2.legend(loc="upper right", fontsize=8)
+        if dual:
+            ax2.plot(
+                steps, dual_l2, "-o", color="C0", markersize=5, linewidth=2,
+                label="dual L2 mean (mem−nomem)",
+            )
+            ax2.plot(
+                steps, dual_xyz, "-s", color="C3", markersize=4, linewidth=2,
+                label="dual xyz L2 mean",
+            )
+            ax2.plot(
+                steps, dual_exec, ":", color="C2", alpha=0.85, linewidth=1.5,
+                label="dual exec L2 (chunk[0])",
+            )
+            ax2.plot(
+                steps, dual_l2_max, "--", color="C1", alpha=0.6, linewidth=1.2,
+                label="dual L2 max",
+            )
+            ax2.set_ylabel("dual action L2")
+            ax2.grid(True, alpha=0.3)
+            ax2.legend(loc="upper right", fontsize=7)
 
-        ax3.plot(steps, grip_mean, "-o", color="C4", markersize=5, linewidth=2, label="gripper |Δ| mean")
-        ax3.plot(steps, bid_lb_grip, "-^", color="C5", markersize=4, linewidth=1.5, label=r"BID $\mathcal{L}_B$ grip")
-        ax3.set_xlabel("frame / step T")
-        ax3.set_ylabel("|Δ gripper|")
-        ax3.set_ylim(bottom=-0.02)
-        ax3.grid(True, alpha=0.3)
-        ax3.legend(loc="upper right", fontsize=8)
+            ax3.plot(steps, vlm_all, "-o", color="C0", markersize=5, linewidth=2, label="VLM L2 all")
+            ax3.plot(steps, vlm_top, "-s", color="C3", markersize=4, linewidth=2, label="VLM L2 top")
+            ax3.plot(steps, vlm_wrist, "-^", color="C2", markersize=4, linewidth=1.5, label="VLM L2 wrist")
+            ax3.set_ylabel("VLM patch L2")
+            ax3.grid(True, alpha=0.3)
+            ax3.legend(loc="upper right", fontsize=7)
 
-        fig.tight_layout()
+            assert ax4 is not None
+            ax4.plot(
+                steps, grip_mean, "-o", color="C4", markersize=5, linewidth=2,
+                label="mem gripper |Δ| mean",
+            )
+            ax4.plot(
+                steps, nm_grip, "--o", color="C4", markersize=4, linewidth=1.5, alpha=0.75,
+                label="no-mem gripper |Δ| mean",
+            )
+            ax4.plot(
+                steps, dual_grip, "-^", color="C5", markersize=4, linewidth=1.5,
+                label="dual |Δ gripper| mean",
+            )
+            ax4.plot(
+                steps, bid_lb_grip, ":", color="C6", markersize=3, linewidth=1.2,
+                label=r"mem BID $\mathcal{L}_B$ grip",
+            )
+            ax4.plot(
+                steps, nm_bid_grip, ":", color="C9", markersize=3, linewidth=1.2,
+                label=r"no-mem BID $\mathcal{L}_B$ grip",
+            )
+            if not has_strip:
+                ax4.set_xlabel("frame / step T")
+            ax4.set_ylabel("|Δ gripper|")
+            ax4.set_ylim(bottom=-0.02)
+            ax4.grid(True, alpha=0.3)
+            ax4.legend(loc="upper right", fontsize=7)
+        else:
+            ax2.plot(steps, vlm_all, "-o", color="C0", markersize=5, linewidth=2, label="VLM L2 all")
+            ax2.plot(steps, vlm_top, "-s", color="C3", markersize=4, linewidth=2, label="VLM L2 top")
+            ax2.plot(steps, vlm_wrist, "-^", color="C2", markersize=4, linewidth=1.5, label="VLM L2 wrist")
+            ax2.set_ylabel("VLM patch L2")
+            ax2.grid(True, alpha=0.3)
+            ax2.legend(loc="upper right", fontsize=8)
+
+            ax3.plot(steps, grip_mean, "-o", color="C4", markersize=5, linewidth=2, label="gripper |Δ| mean")
+            ax3.plot(steps, bid_lb_grip, "-^", color="C5", markersize=4, linewidth=1.5, label=r"BID $\mathcal{L}_B$ grip")
+            if not has_strip:
+                ax3.set_xlabel("frame / step T")
+            ax3.set_ylabel("|Δ gripper|")
+            ax3.set_ylim(bottom=-0.02)
+            ax3.grid(True, alpha=0.3)
+            ax3.legend(loc="upper right", fontsize=8)
+
+        if has_strip and ax_img is not None:
+            x0 = float(steps[0]) - 0.5
+            x1 = float(steps[-1]) + 0.5
+            ax_img.set_xlim(x0, x1)
+            ax_img.set_ylim(0.0, 1.0)
+            ax_img.set_yticks([])
+            ax_img.set_ylabel("sim", rotation=0, labelpad=18, va="center")
+            ax_img.set_xlabel("frame / step T")
+            ax_img.set_facecolor("#f4f4f4")
+            for spine in ax_img.spines.values():
+                spine.set_visible(False)
+            # Fixed on-screen size keeps thumbs square (no axes stretch).
+            fig_w_in = float(figsize[0])
+            slot_in = 0.82 * fig_w_in / max(len(steps), 1)
+            target_in = min(0.42, max(0.22, slot_in * 0.85))
+            zoom = target_in * self.dpi / float(frame_thumb_h)
+            for s, thumb in zip(steps, thumbs):
+                oi = OffsetImage(thumb, zoom=zoom)
+                ab = AnnotationBbox(
+                    oi,
+                    (float(s), 0.5),
+                    xycoords="data",
+                    box_alignment=(0.5, 0.5),
+                    pad=0.15,
+                    frameon=True,
+                    bboxprops=dict(edgecolor="#555555", linewidth=0.4),
+                )
+                ax_img.add_artist(ab)
+            if len(steps) <= 40:
+                ax_img.set_xticks(steps)
+            else:
+                tick_idx = np.linspace(0, len(steps) - 1, num=min(20, len(steps)), dtype=int)
+                ax_img.set_xticks(steps[tick_idx])
+
+        if has_strip:
+            fig.subplots_adjust(hspace=0.12, left=0.08, right=0.98, top=0.95, bottom=0.06)
+        else:
+            fig.tight_layout()
 
         fig_path = self._ep_dir / f"ep{self._episode_idx:03d}_l2.png"
         fig.savefig(fig_path, dpi=self.dpi)
@@ -401,22 +772,48 @@ class ChunkSurpriseTracker:
 
         csv_path = self._ep_dir / f"ep{self._episode_idx:03d}_l2.csv"
         with csv_path.open("w") as f:
-            f.write(
-                "step,overlap_l2_mean,overlap_l2_max,overlap_xyz_mean,overlap_grip_mean,"
-                "exec_l2,bid_lb,bid_lb_xyz,bid_lb_grip,bid_rho,"
-                "vlm_l2_all,vlm_l2_top,vlm_l2_wrist\n"
-            )
-            for row in zip(
-                steps, l2_mean, l2_max, xyz_mean, grip_mean, exec_l2,
-                bid_lb, bid_lb_xyz, bid_lb_grip,
-                vlm_all, vlm_top, vlm_wrist,
-            ):
-                s, a, b, c, d, e, bl, bx, bg, va, vt, vw = row
+            if dual:
                 f.write(
-                    f"{int(s)},{a:.8f},{b:.8f},{c:.8f},{d:.8f},{e:.8f},"
-                    f"{bl:.8f},{bx:.8f},{bg:.8f},{self.bid_rho:.4f},"
-                    f"{va:.8f},{vt:.8f},{vw:.8f}\n"
+                    "step,"
+                    "overlap_l2_mean,overlap_l2_max,overlap_xyz_mean,overlap_grip_mean,"
+                    "exec_l2,bid_lb,bid_lb_xyz,bid_lb_grip,"
+                    "nomem_overlap_l2_mean,nomem_overlap_l2_max,nomem_overlap_xyz_mean,"
+                    "nomem_overlap_grip_mean,nomem_exec_l2,nomem_bid_lb,nomem_bid_lb_xyz,"
+                    "nomem_bid_lb_grip,"
+                    "dual_l2_mean,dual_l2_max,dual_l2_exec,dual_xyz_mean,dual_grip_mean,"
+                    "bid_rho,vlm_l2_all,vlm_l2_top,vlm_l2_wrist\n"
                 )
+                for i, s in enumerate(steps):
+                    f.write(
+                        f"{int(s)},"
+                        f"{l2_mean[i]:.8f},{l2_max[i]:.8f},{xyz_mean[i]:.8f},{grip_mean[i]:.8f},"
+                        f"{exec_l2[i]:.8f},{bid_lb[i]:.8f},{bid_lb_xyz[i]:.8f},{bid_lb_grip[i]:.8f},"
+                        f"{self._nomem['l2_mean'][i]:.8f},{self._nomem['l2_max'][i]:.8f},"
+                        f"{self._nomem['xyz_mean'][i]:.8f},{self._nomem['grip_mean'][i]:.8f},"
+                        f"{self._nomem['exec_l2'][i]:.8f},{self._nomem['bid_lb'][i]:.8f},"
+                        f"{self._nomem['bid_lb_xyz'][i]:.8f},{self._nomem['bid_lb_grip'][i]:.8f},"
+                        f"{self._dual_l2_mean[i]:.8f},{self._dual_l2_max[i]:.8f},"
+                        f"{self._dual_l2_exec[i]:.8f},{self._dual_xyz_mean[i]:.8f},"
+                        f"{self._dual_grip_mean[i]:.8f},"
+                        f"{self.bid_rho:.4f},{vlm_all[i]:.8f},{vlm_top[i]:.8f},{vlm_wrist[i]:.8f}\n"
+                    )
+            else:
+                f.write(
+                    "step,overlap_l2_mean,overlap_l2_max,overlap_xyz_mean,overlap_grip_mean,"
+                    "exec_l2,bid_lb,bid_lb_xyz,bid_lb_grip,bid_rho,"
+                    "vlm_l2_all,vlm_l2_top,vlm_l2_wrist\n"
+                )
+                for row in zip(
+                    steps, l2_mean, l2_max, xyz_mean, grip_mean, exec_l2,
+                    bid_lb, bid_lb_xyz, bid_lb_grip,
+                    vlm_all, vlm_top, vlm_wrist,
+                ):
+                    s, a, b, c, d, e, bl, bx, bg, va, vt, vw = row
+                    f.write(
+                        f"{int(s)},{a:.8f},{b:.8f},{c:.8f},{d:.8f},{e:.8f},"
+                        f"{bl:.8f},{bx:.8f},{bg:.8f},{self.bid_rho:.4f},"
+                        f"{va:.8f},{vt:.8f},{vw:.8f}\n"
+                    )
 
         out = EpisodeL2PlotPath(
             episode_idx=self._episode_idx,
@@ -426,18 +823,7 @@ class ChunkSurpriseTracker:
         self._plot_paths.append(out)
         self._episode_idx = None
         self._ep_dir = None
-        self._steps = []
-        self._l2_mean = []
-        self._l2_max = []
-        self._xyz_mean = []
-        self._grip_mean = []
-        self._exec_l2 = []
-        self._bid_lb = []
-        self._bid_lb_xyz = []
-        self._bid_lb_grip = []
-        self._vlm_all = []
-        self._vlm_top = []
-        self._vlm_wrist = []
+        self._reset_series()
         return out
 
     @property
@@ -804,11 +1190,16 @@ __all__ = [
     "EpisodeFullTrajectoryPaths",
     "ChunkOverlapMetrics",
     "VlmPatchSurpriseMetrics",
+    "DualForwardChunkMetrics",
     "integrate_delta_ee_trajectory",
     "render_episode_full_trajectory",
     "compute_chunk_overlap_metrics",
     "compute_vlm_patch_surprise",
+    "compute_dual_chunk_l2",
     "format_chunk_overlap_log",
+    "build_step_frame_strip",
+    "build_square_thumbs",
+    "select_frames_for_steps",
     "ChunkSurpriseTracker",
     "EpisodeL2PlotPath",
 ]

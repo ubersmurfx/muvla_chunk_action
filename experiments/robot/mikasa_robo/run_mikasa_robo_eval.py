@@ -97,6 +97,7 @@ with contextlib.redirect_stdout(_startup_stdout):
         ActionChunkVisualizer,
         ChunkSurpriseTracker,
         compute_chunk_overlap_metrics,
+        compute_dual_chunk_l2,
         compute_vlm_patch_surprise,
         format_chunk_overlap_log,
     )
@@ -214,6 +215,10 @@ class GenerateConfig:
     log_chunk_surprise: bool = True
     # BID backward-coherence decay rho (Liu et al.); nearer horizon steps weigh more.
     bid_rho: float = 0.5
+    # When True and use_memory=True: each policy query also runs a shadow forward
+    # without MEM tokens (same obs). Env / memory still follow the mem path;
+    # surprise plots overlay mem vs no-mem RH metrics + same-step dual L2.
+    dual_forward_memory: bool = True
 
     # Export a step-level dataset for later surprise/event analysis.
     # Writes steps.csv + steps.jsonl + episodes.csv + metadata.json.
@@ -299,6 +304,12 @@ def validate_config(cfg: GenerateConfig) -> None:
         cfg.memory_update = cfg.memory_update or "tbptt"
         cfg.ema_alpha = cfg.ema_alpha if cfg.ema_alpha is not None else 0.1
         cfg.attention_mask_mode = cfg.attention_mask_mode or "custom"
+        if cfg.dual_forward_memory:
+            console.print(
+                "[yellow]warning:[/yellow] dual_forward_memory=True but "
+                "use_memory=False — shadow no-mem forward is a no-op; disabling."
+            )
+            cfg.dual_forward_memory = False
 
     # ── Resolve receding_horizon ──────────────────────────────────────────
     # Memory-enabled checkpoints REQUIRE receding-horizon execution. During
@@ -513,6 +524,14 @@ def _actions_list_to_chunk(actions) -> np.ndarray:
     return np.stack([np.asarray(a, dtype=np.float64) for a in actions], axis=0)
 
 
+def _copy_observation_for_shadow(observation: dict) -> dict:
+    """Shallow-copy obs; deep-copy proprio so get_vla_action won't double-normalize."""
+    shadow = dict(observation)
+    if "state" in shadow and shadow["state"] is not None:
+        shadow["state"] = np.array(shadow["state"], copy=True)
+    return shadow
+
+
 def _log_chunk_surprise_step(
     prev_chunk: Optional[np.ndarray],
     chunk_arr: np.ndarray,
@@ -524,6 +543,8 @@ def _log_chunk_surprise_step(
     prev_proj: Optional[np.ndarray] = None,
     curr_proj: Optional[np.ndarray] = None,
     num_images_in_input: int = 2,
+    prev_chunk_nomem: Optional[np.ndarray] = None,
+    chunk_nomem: Optional[np.ndarray] = None,
 ):
     if not enabled and tracker is None:
         return None, None
@@ -532,17 +553,47 @@ def _log_chunk_surprise_step(
         vlm = compute_vlm_patch_surprise(
             prev_proj, curr_proj, num_images=num_images_in_input
         )
+    dual = None
+    if chunk_nomem is not None:
+        dual = compute_dual_chunk_l2(chunk_arr, chunk_nomem)
+    metrics_nomem = None
     if prev_chunk is None:
         if enabled:
-            log_message(f"[chunk-surprise] step={step} (no previous chunk)", log_file)
+            extra = ""
+            if dual is not None:
+                extra = (
+                    f" dual_l2_mean={dual.dual_l2_mean:.6f} "
+                    f"dual_l2_exec={dual.dual_l2_exec:.6f}"
+                )
+            log_message(
+                f"[chunk-surprise] step={step} (no previous chunk){extra}",
+                log_file,
+            )
         if tracker is not None:
-            tracker.record(step, metrics=None, vlm=None)
+            tracker.record(
+                step, metrics=None, vlm=None, metrics_nomem=None, dual=dual
+            )
         return None, None
     metrics = compute_chunk_overlap_metrics(prev_chunk, chunk_arr, rho=bid_rho)
+    if prev_chunk_nomem is not None and chunk_nomem is not None:
+        metrics_nomem = compute_chunk_overlap_metrics(
+            prev_chunk_nomem, chunk_nomem, rho=bid_rho
+        )
     if enabled:
-        log_message(format_chunk_overlap_log(step, metrics, vlm=vlm), log_file)
+        log_message(
+            format_chunk_overlap_log(
+                step, metrics, vlm=vlm, metrics_nomem=metrics_nomem, dual=dual
+            ),
+            log_file,
+        )
     if tracker is not None:
-        tracker.record(step, metrics=metrics, vlm=vlm)
+        tracker.record(
+            step,
+            metrics=metrics,
+            vlm=vlm,
+            metrics_nomem=metrics_nomem,
+            dual=dual,
+        )
     return metrics, vlm
 
 
@@ -666,7 +717,33 @@ def run_episode(
     mem_state_delta_l1_max = 0.0
     mem_state_delta_l1_min = float("inf")
     prev_chunk: Optional[np.ndarray] = None
+    prev_chunk_nomem: Optional[np.ndarray] = None
     prev_proj: Optional[np.ndarray] = None
+    do_dual = bool(
+        cfg.dual_forward_memory and cfg.use_memory and cfg.log_chunk_surprise
+    )
+
+    def _shadow_nomem_chunk(obs_dict) -> Optional[np.ndarray]:
+        """Second forward without MEM; does not update mem_state or env."""
+        if not do_dual:
+            return None
+        shadow_obs = _copy_observation_for_shadow(obs_dict)
+        shadow_result = get_action(
+            cfg,
+            model,
+            shadow_obs,
+            language_instruction,
+            processor=processor,
+            action_head=action_head,
+            proprio_projector=proprio_projector,
+            memory_state=None,
+            use_memory_mask=False,
+            attention_mask_mode=cfg.attention_mask_mode,
+            projected_patches_out=None,
+        )
+        # No memory → get_action returns a plain action list.
+        shadow_actions = shadow_result
+        return _actions_list_to_chunk(shadow_actions)
 
     try:
         for step in range(episode_timeout):
@@ -675,6 +752,10 @@ def run_episode(
 
             if cfg.receding_horizon:
                 # Receding horizon control: re-query model every step, execute only first action
+                # Copy raw proprio before primary forward mutates observation["state"].
+                obs_for_shadow = (
+                    _copy_observation_for_shadow(observation) if do_dual else None
+                )
                 mem_input = mem_state  # save M^in_t for EMA blend
                 patches_out: list = []
                 result = get_action(
@@ -714,6 +795,15 @@ def run_episode(
                     f"Expected chunk of length {NUM_ACTIONS_CHUNK}, got {len(actions)}"
                 )
                 chunk_arr = _actions_list_to_chunk(actions)
+                chunk_nomem = None
+                if do_dual and obs_for_shadow is not None:
+                    try:
+                        chunk_nomem = _shadow_nomem_chunk(obs_for_shadow)
+                    except Exception as dual_ex:
+                        log_message(
+                            f"[dual-forward] step {step} no-mem shadow failed: {dual_ex}",
+                            log_file,
+                        )
                 curr_proj = None
                 if patches_out:
                     curr_proj = patches_out[0].detach().float().cpu().numpy()
@@ -731,10 +821,14 @@ def run_episode(
                         prev_proj=prev_proj,
                         curr_proj=curr_proj,
                         num_images_in_input=cfg.num_images_in_input,
+                        prev_chunk_nomem=prev_chunk_nomem,
+                        chunk_nomem=chunk_nomem,
                     )
                 except Exception as surprise_ex:
                     log_message(f"[chunk-surprise] step {step} failed: {surprise_ex}", log_file)
                 prev_chunk = chunk_arr.copy()
+                if chunk_nomem is not None:
+                    prev_chunk_nomem = chunk_nomem.copy()
                 if curr_proj is not None:
                     prev_proj = curr_proj
                 if chunk_viz is not None:
@@ -751,6 +845,9 @@ def run_episode(
             else:
                 # Open-loop chunking: requery model when action queue is empty
                 if len(action_queue) == 0:
+                    obs_for_shadow = (
+                        _copy_observation_for_shadow(observation) if do_dual else None
+                    )
                     mem_input = mem_state  # save M^in_t for EMA blend
                     patches_out: list = []
                     result = get_action(
@@ -775,6 +872,15 @@ def run_episode(
                     else:
                         actions = result
                     chunk_arr = _actions_list_to_chunk(actions)
+                    chunk_nomem = None
+                    if do_dual and obs_for_shadow is not None:
+                        try:
+                            chunk_nomem = _shadow_nomem_chunk(obs_for_shadow)
+                        except Exception as dual_ex:
+                            log_message(
+                                f"[dual-forward] step {step} no-mem shadow failed: {dual_ex}",
+                                log_file,
+                            )
                     curr_proj = None
                     if patches_out:
                         curr_proj = patches_out[0].detach().float().cpu().numpy()
@@ -792,10 +898,14 @@ def run_episode(
                             prev_proj=prev_proj,
                             curr_proj=curr_proj,
                             num_images_in_input=cfg.num_images_in_input,
+                            prev_chunk_nomem=prev_chunk_nomem,
+                            chunk_nomem=chunk_nomem,
                         )
                     except Exception as surprise_ex:
                         log_message(f"[chunk-surprise] step {step} failed: {surprise_ex}", log_file)
                     prev_chunk = chunk_arr.copy()
+                    if chunk_nomem is not None:
+                        prev_chunk_nomem = chunk_nomem.copy()
                     if curr_proj is not None:
                         prev_proj = curr_proj
                     if chunk_viz is not None:
@@ -989,7 +1099,9 @@ def run_episode(
     if chunk_viz is not None:
         chunk_viz.end_episode()
     if surprise_tracker is not None:
-        plot_path = surprise_tracker.end_episode()
+        # Prefer scene render (matches rollout video left panel); fall back to top cam.
+        frames_for_plot = scene_frames if scene_frames else top_frames
+        plot_path = surprise_tracker.end_episode(sim_frames=frames_for_plot)
         if plot_path is not None:
             log_message(f"[chunk-surprise] L2+BID+VLM plot: {plot_path.figure}", log_file)
 
@@ -1008,6 +1120,8 @@ def _build_header_panel(cfg: GenerateConfig, episode_timeout: Optional[int] = No
             mem_line = f"[green]on[/]  · {cfg.num_mem_tokens} tokens · EMA α={cfg.ema_alpha} (auto)"
         else:
             mem_line = f"[green]on[/]  · {cfg.num_mem_tokens} tokens · TBPTT (auto)"
+        if cfg.dual_forward_memory:
+            mem_line += " · [cyan]dual-forward ablation[/]"
     else:
         mem_line = "[dim]off[/]"
 
@@ -1092,6 +1206,10 @@ def main(cfg: GenerateConfig) -> None:
         log_file,
     )
     log_message(f"Chunk surprise logging: {cfg.log_chunk_surprise}", log_file)
+    log_message(
+        f"Dual forward (mem vs no-mem): {cfg.dual_forward_memory}",
+        log_file,
+    )
 
     # ── Console: opening config panel ────────────────────────────────────
     console.print()
@@ -1139,14 +1257,27 @@ def main(cfg: GenerateConfig) -> None:
         else:
             surprise_root = os.path.join("./chunk_surprise", DATE_TIME, cfg.env_id)
         surprise_tracker = ChunkSurpriseTracker(
-            output_dir=surprise_root, bid_rho=cfg.bid_rho
+            output_dir=surprise_root,
+            bid_rho=cfg.bid_rho,
+            dual_memory=bool(cfg.dual_forward_memory and cfg.use_memory),
+        )
+        dual_note = (
+            " · dual mem vs no-mem overlay"
+            if (cfg.dual_forward_memory and cfg.use_memory)
+            else ""
         )
         log_message(
-            f"Chunk L2+BID+VLM plots dir: {surprise_root} (bid_rho={cfg.bid_rho})",
+            f"Chunk L2+BID+VLM plots dir: {surprise_root} "
+            f"(bid_rho={cfg.bid_rho}{dual_note})",
             log_file,
         )
         console.print(
             f"  [bold cyan]L2+BID+VLM plots:[/] [dim]{surprise_root}/episode_XXX/epXXX_l2.png[/]"
+            + (
+                " [dim](mem vs no-mem dual forward)[/]"
+                if (cfg.dual_forward_memory and cfg.use_memory)
+                else ""
+            )
         )
 
     dataset_writer = None
