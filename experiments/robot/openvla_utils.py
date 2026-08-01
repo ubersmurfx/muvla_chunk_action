@@ -841,6 +841,7 @@ def get_vla_action(
     use_memory_mask: bool = False,
     attention_mask_mode: str = "custom",
     projected_patches_out: Optional[list] = None,
+    actions_hidden_out: Optional[list] = None,
 ):
     """
     Generate action predictions with the VLA policy.
@@ -902,7 +903,7 @@ def get_vla_action(
         # Generate action
         if action_head is None:
             # Standard VLA output (single-image inputs, discrete actions)
-            action, _ = vla.predict_action(
+            action, actions_hidden = vla.predict_action(
                 **inputs,
                 unnorm_key=cfg.unnorm_key,
                 do_sample=False,
@@ -926,16 +927,63 @@ def get_vla_action(
                 projected_patches_out=projected_patches_out,
             )
             if use_memory_mask and memory_state is not None:
-                action, _, new_memory_state = result
+                action, actions_hidden, new_memory_state = result
             else:
-                action, _ = result
+                action, actions_hidden = result
                 new_memory_state = None
+
+        if actions_hidden_out is not None and actions_hidden is not None:
+            actions_hidden_out.append(actions_hidden)
 
     # Return action chunk as list of actions
     actions = [action[i] for i in range(len(action))]
     if use_memory_mask and memory_state is not None:
         return actions, new_memory_state
     return actions
+
+
+def sample_action_chunks_from_hidden(
+    vla: torch.nn.Module,
+    action_head: torch.nn.Module,
+    actions_hidden_states: torch.Tensor,
+    *,
+    unnorm_key: str,
+    num_samples: int,
+    noise_std: float = 0.05,
+    include_deterministic: bool = True,
+) -> np.ndarray:
+    """Sample N action chunks by re-running only the L1 head on (noisy) hidden states.
+
+    The backbone forward is not repeated. Sample 0 can be the deterministic head
+    output; samples 1..N-1 add i.i.d. Gaussian noise to ``actions_hidden_states``.
+
+    Returns:
+        np.ndarray of shape ``(num_samples, H, 7)`` in unnormalized action space.
+    """
+    if action_head is None:
+        raise ValueError("sample_action_chunks_from_hidden requires an L1 action_head")
+    if num_samples < 2:
+        raise ValueError(f"num_samples must be >= 2, got {num_samples}")
+    if noise_std < 0.0:
+        raise ValueError(f"noise_std must be >= 0, got {noise_std}")
+
+    chunks: list[np.ndarray] = []
+    with torch.inference_mode():
+        for i in range(int(num_samples)):
+            if include_deterministic and i == 0:
+                h = actions_hidden_states
+            else:
+                h = actions_hidden_states + (
+                    float(noise_std) * torch.randn_like(actions_hidden_states)
+                )
+            normalized = action_head.predict_action(h)
+            # Match modeling_prismatic: (B, H, 7) → (H, 7) numpy
+            if normalized.ndim == 3:
+                normalized = normalized[0]
+            normalized_np = normalized.float().cpu().detach().numpy()
+            unnorm = vla._unnormalize_actions(normalized_np, unnorm_key)
+            chunks.append(np.asarray(unnorm, dtype=np.float64))
+    return np.stack(chunks, axis=0)
 
 
 def get_action_from_server(

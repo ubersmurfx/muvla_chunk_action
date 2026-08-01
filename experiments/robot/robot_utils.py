@@ -110,6 +110,7 @@ def get_action(
     use_memory_mask: bool = False,
     attention_mask_mode: str = "custom",
     projected_patches_out: Optional[list] = None,
+    actions_hidden_out: Optional[list] = None,
 ):
     """
     Query the model to get action predictions.
@@ -126,6 +127,7 @@ def get_action(
         use_film: Whether to use FiLM
         memory_state: Optional memory state tensor for mu-VLA
         use_memory_mask: Whether to use custom mu-VLA attention mask
+        actions_hidden_out: Optional sink list; receives action-token hidden states
 
     Returns:
         actions or (actions, new_memory_state) when memory is used
@@ -149,6 +151,7 @@ def get_action(
                 use_memory_mask=use_memory_mask,
                 attention_mask_mode=attention_mask_mode,
                 projected_patches_out=projected_patches_out,
+                actions_hidden_out=actions_hidden_out,
             )
         else:
             raise ValueError(f"Unsupported model family: {cfg.model_family}")

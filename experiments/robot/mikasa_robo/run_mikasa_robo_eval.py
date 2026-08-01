@@ -92,16 +92,21 @@ with contextlib.redirect_stdout(_startup_stdout):
         get_memory_module,
         get_processor,
         get_proprio_projector,
+        sample_action_chunks_from_hidden,
     )
     from experiments.robot.mikasa_robo.action_chunk_visualizer import (
         ActionChunkVisualizer,
         ChunkSurpriseTracker,
+        compute_action_sample_metrics,
         compute_chunk_overlap_metrics,
-        compute_dual_chunk_l2,
         compute_vlm_patch_surprise,
         format_chunk_overlap_log,
     )
+    from experiments.robot.mikasa_robo.surprise_run_summary import (
+        write_chunk_surprise_run_summary,
+    )
     from experiments.robot.mikasa_robo.episode_dataset_exporter import EpisodeDatasetWriter
+    from experiments.robot.mikasa_robo.mikasa_phase import resolve_mikasa_phase
     from experiments.robot.robot_utils import (
         get_action,
         get_image_resize_size,
@@ -215,10 +220,13 @@ class GenerateConfig:
     log_chunk_surprise: bool = True
     # BID backward-coherence decay rho (Liu et al.); nearer horizon steps weigh more.
     bid_rho: float = 0.5
-    # When True and use_memory=True: each policy query also runs a shadow forward
-    # without MEM tokens (same obs). Env / memory still follow the mem path;
-    # surprise plots overlay mem vs no-mem RH metrics + same-step dual L2.
-    dual_forward_memory: bool = True
+    # Auto-label "important" as ±window steps around phase transitions.
+    phase_importance_window: int = 1
+    # Action-sample unc disabled (legacy CLI flags kept; N>=2 would re-enable).
+    num_action_samples: int = 0
+    action_sample_noise_std: float = 0.05
+    # Optional comma-separated length-7 weights for action dims (default equal).
+    action_sample_dim_weights: Optional[str] = None
 
     # Export a step-level dataset for later surprise/event analysis.
     # Writes steps.csv + steps.jsonl + episodes.csv + metadata.json.
@@ -304,12 +312,13 @@ def validate_config(cfg: GenerateConfig) -> None:
         cfg.memory_update = cfg.memory_update or "tbptt"
         cfg.ema_alpha = cfg.ema_alpha if cfg.ema_alpha is not None else 0.1
         cfg.attention_mask_mode = cfg.attention_mask_mode or "custom"
-        if cfg.dual_forward_memory:
-            console.print(
-                "[yellow]warning:[/yellow] dual_forward_memory=True but "
-                "use_memory=False — shadow no-mem forward is a no-op; disabling."
-            )
-            cfg.dual_forward_memory = False
+
+    assert cfg.num_action_samples >= 0, (
+        f"num_action_samples must be >= 0, got {cfg.num_action_samples}"
+    )
+    assert cfg.action_sample_noise_std >= 0.0, (
+        f"action_sample_noise_std must be >= 0, got {cfg.action_sample_noise_std}"
+    )
 
     # ── Resolve receding_horizon ──────────────────────────────────────────
     # Memory-enabled checkpoints REQUIRE receding-horizon execution. During
@@ -524,12 +533,15 @@ def _actions_list_to_chunk(actions) -> np.ndarray:
     return np.stack([np.asarray(a, dtype=np.float64) for a in actions], axis=0)
 
 
-def _copy_observation_for_shadow(observation: dict) -> dict:
-    """Shallow-copy obs; deep-copy proprio so get_vla_action won't double-normalize."""
-    shadow = dict(observation)
-    if "state" in shadow and shadow["state"] is not None:
-        shadow["state"] = np.array(shadow["state"], copy=True)
-    return shadow
+def _parse_action_dim_weights(raw: Optional[str]) -> Optional[np.ndarray]:
+    if raw is None or str(raw).strip() == "":
+        return None
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if len(parts) != 7:
+        raise ValueError(
+            f"action_sample_dim_weights must have 7 comma-separated floats, got {len(parts)}: {raw!r}"
+        )
+    return np.asarray([float(p) for p in parts], dtype=np.float64)
 
 
 def _log_chunk_surprise_step(
@@ -543,8 +555,8 @@ def _log_chunk_surprise_step(
     prev_proj: Optional[np.ndarray] = None,
     curr_proj: Optional[np.ndarray] = None,
     num_images_in_input: int = 2,
-    prev_chunk_nomem: Optional[np.ndarray] = None,
-    chunk_nomem: Optional[np.ndarray] = None,
+    sample_unc=None,
+    phase: Optional[str] = None,
 ):
     if not enabled and tracker is None:
         return None, None
@@ -553,48 +565,55 @@ def _log_chunk_surprise_step(
         vlm = compute_vlm_patch_surprise(
             prev_proj, curr_proj, num_images=num_images_in_input
         )
-    dual = None
-    if chunk_nomem is not None:
-        dual = compute_dual_chunk_l2(chunk_arr, chunk_nomem)
-    metrics_nomem = None
     if prev_chunk is None:
         if enabled:
-            extra = ""
-            if dual is not None:
-                extra = (
-                    f" dual_l2_mean={dual.dual_l2_mean:.6f} "
-                    f"dual_l2_exec={dual.dual_l2_exec:.6f}"
-                )
+            phase_s = f" phase={phase}" if phase else ""
             log_message(
-                f"[chunk-surprise] step={step} (no previous chunk){extra}",
+                f"[chunk-surprise] step={step} (no previous chunk){phase_s}",
                 log_file,
             )
         if tracker is not None:
             tracker.record(
-                step, metrics=None, vlm=None, metrics_nomem=None, dual=dual
+                step, metrics=None, vlm=None, sample_unc=sample_unc, phase=phase
             )
         return None, None
     metrics = compute_chunk_overlap_metrics(prev_chunk, chunk_arr, rho=bid_rho)
-    if prev_chunk_nomem is not None and chunk_nomem is not None:
-        metrics_nomem = compute_chunk_overlap_metrics(
-            prev_chunk_nomem, chunk_nomem, rho=bid_rho
-        )
     if enabled:
         log_message(
-            format_chunk_overlap_log(
-                step, metrics, vlm=vlm, metrics_nomem=metrics_nomem, dual=dual
-            ),
+            format_chunk_overlap_log(step, metrics, vlm=vlm, sample_unc=sample_unc),
             log_file,
         )
     if tracker is not None:
         tracker.record(
-            step,
-            metrics=metrics,
-            vlm=vlm,
-            metrics_nomem=metrics_nomem,
-            dual=dual,
+            step, metrics=metrics, vlm=vlm, sample_unc=sample_unc, phase=phase
         )
     return metrics, vlm
+
+
+def _maybe_compute_sample_unc(
+    cfg: GenerateConfig,
+    model,
+    action_head,
+    actions_hidden,
+    dim_weights: Optional[np.ndarray],
+):
+    """Head-only N-sample disagreement; None if disabled / unavailable."""
+    n = int(getattr(cfg, "num_action_samples", 0) or 0)
+    if n < 2 or action_head is None or actions_hidden is None:
+        return None
+    try:
+        sampled = sample_action_chunks_from_hidden(
+            model,
+            action_head,
+            actions_hidden,
+            unnorm_key=cfg.unnorm_key,
+            num_samples=n,
+            noise_std=float(cfg.action_sample_noise_std),
+            include_deterministic=True,
+        )
+        return compute_action_sample_metrics(sampled, dim_weights=dim_weights)
+    except Exception:
+        return None
 
 
 def _env_reset_with_seed(env, seed: int):
@@ -683,6 +702,9 @@ def run_episode(
     top_frames = []
     wrist_frames = []
     scene_frames: list = []
+    # Query-time scene frames for surprise plots (same clock as phase + metrics).
+    # Post-step `scene_frames` stay for rollout video (avoids Sapien reset sync glitch).
+    query_scene_frames: list = []
     success_once = False
 
     if chunk_viz is not None:
@@ -717,47 +739,38 @@ def run_episode(
     mem_state_delta_l1_max = 0.0
     mem_state_delta_l1_min = float("inf")
     prev_chunk: Optional[np.ndarray] = None
-    prev_chunk_nomem: Optional[np.ndarray] = None
     prev_proj: Optional[np.ndarray] = None
-    do_dual = bool(
-        cfg.dual_forward_memory and cfg.use_memory and cfg.log_chunk_surprise
+    sample_dim_weights = _parse_action_dim_weights(
+        getattr(cfg, "action_sample_dim_weights", None)
     )
-
-    def _shadow_nomem_chunk(obs_dict) -> Optional[np.ndarray]:
-        """Second forward without MEM; does not update mem_state or env."""
-        if not do_dual:
-            return None
-        shadow_obs = _copy_observation_for_shadow(obs_dict)
-        shadow_result = get_action(
-            cfg,
-            model,
-            shadow_obs,
-            language_instruction,
-            processor=processor,
-            action_head=action_head,
-            proprio_projector=proprio_projector,
-            memory_state=None,
-            use_memory_mask=False,
-            attention_mask_mode=cfg.attention_mask_mode,
-            projected_patches_out=None,
-        )
-        # No memory → get_action returns a plain action list.
-        shadow_actions = shadow_result
-        return _actions_list_to_chunk(shadow_actions)
+    do_action_samples = (
+        cfg.log_chunk_surprise
+        and int(getattr(cfg, "num_action_samples", 0) or 0) >= 2
+        and action_head is not None
+    )
+    sample_unc = None
+    surprise_metrics = None
+    vlm_metrics = None
+    chunk_arr = None
 
     try:
         for step in range(episode_timeout):
+            # Phase at query time (pre-step info) — aligns with metrics + query frames.
+            phase = resolve_mikasa_phase(env, info)
+            if surprise_tracker is not None:
+                try:
+                    query_scene_frames.append(render_scene_frame(env))
+                except Exception:
+                    pass
+
             # Prepare observation
             observation, base_img = prepare_observation(obs)
 
             if cfg.receding_horizon:
                 # Receding horizon control: re-query model every step, execute only first action
-                # Copy raw proprio before primary forward mutates observation["state"].
-                obs_for_shadow = (
-                    _copy_observation_for_shadow(observation) if do_dual else None
-                )
                 mem_input = mem_state  # save M^in_t for EMA blend
                 patches_out: list = []
+                hidden_out: list = []
                 result = get_action(
                     cfg,
                     model,
@@ -770,6 +783,7 @@ def run_episode(
                     use_memory_mask=cfg.use_memory,
                     attention_mask_mode=cfg.attention_mask_mode,
                     projected_patches_out=patches_out if cfg.log_chunk_surprise else None,
+                    actions_hidden_out=hidden_out if do_action_samples else None,
                 )
                 forward_calls += 1
                 if cfg.use_memory and mem_state is not None:
@@ -795,18 +809,14 @@ def run_episode(
                     f"Expected chunk of length {NUM_ACTIONS_CHUNK}, got {len(actions)}"
                 )
                 chunk_arr = _actions_list_to_chunk(actions)
-                chunk_nomem = None
-                if do_dual and obs_for_shadow is not None:
-                    try:
-                        chunk_nomem = _shadow_nomem_chunk(obs_for_shadow)
-                    except Exception as dual_ex:
-                        log_message(
-                            f"[dual-forward] step {step} no-mem shadow failed: {dual_ex}",
-                            log_file,
-                        )
                 curr_proj = None
                 if patches_out:
                     curr_proj = patches_out[0].detach().float().cpu().numpy()
+                sample_unc = None
+                if do_action_samples and hidden_out:
+                    sample_unc = _maybe_compute_sample_unc(
+                        cfg, model, action_head, hidden_out[0], sample_dim_weights
+                    )
                 surprise_metrics = None
                 vlm_metrics = None
                 try:
@@ -821,14 +831,12 @@ def run_episode(
                         prev_proj=prev_proj,
                         curr_proj=curr_proj,
                         num_images_in_input=cfg.num_images_in_input,
-                        prev_chunk_nomem=prev_chunk_nomem,
-                        chunk_nomem=chunk_nomem,
+                        sample_unc=sample_unc,
+                        phase=phase,
                     )
                 except Exception as surprise_ex:
                     log_message(f"[chunk-surprise] step {step} failed: {surprise_ex}", log_file)
                 prev_chunk = chunk_arr.copy()
-                if chunk_nomem is not None:
-                    prev_chunk_nomem = chunk_nomem.copy()
                 if curr_proj is not None:
                     prev_proj = curr_proj
                 if chunk_viz is not None:
@@ -845,11 +853,9 @@ def run_episode(
             else:
                 # Open-loop chunking: requery model when action queue is empty
                 if len(action_queue) == 0:
-                    obs_for_shadow = (
-                        _copy_observation_for_shadow(observation) if do_dual else None
-                    )
                     mem_input = mem_state  # save M^in_t for EMA blend
                     patches_out: list = []
+                    hidden_out: list = []
                     result = get_action(
                         cfg,
                         model,
@@ -862,6 +868,7 @@ def run_episode(
                         use_memory_mask=cfg.use_memory,
                         attention_mask_mode=cfg.attention_mask_mode,
                         projected_patches_out=patches_out if cfg.log_chunk_surprise else None,
+                        actions_hidden_out=hidden_out if do_action_samples else None,
                     )
                     if cfg.use_memory and mem_state is not None:
                         actions, new_mem = result
@@ -872,18 +879,14 @@ def run_episode(
                     else:
                         actions = result
                     chunk_arr = _actions_list_to_chunk(actions)
-                    chunk_nomem = None
-                    if do_dual and obs_for_shadow is not None:
-                        try:
-                            chunk_nomem = _shadow_nomem_chunk(obs_for_shadow)
-                        except Exception as dual_ex:
-                            log_message(
-                                f"[dual-forward] step {step} no-mem shadow failed: {dual_ex}",
-                                log_file,
-                            )
                     curr_proj = None
                     if patches_out:
                         curr_proj = patches_out[0].detach().float().cpu().numpy()
+                    sample_unc = None
+                    if do_action_samples and hidden_out:
+                        sample_unc = _maybe_compute_sample_unc(
+                            cfg, model, action_head, hidden_out[0], sample_dim_weights
+                        )
                     surprise_metrics = None
                     vlm_metrics = None
                     try:
@@ -898,14 +901,12 @@ def run_episode(
                             prev_proj=prev_proj,
                             curr_proj=curr_proj,
                             num_images_in_input=cfg.num_images_in_input,
-                            prev_chunk_nomem=prev_chunk_nomem,
-                            chunk_nomem=chunk_nomem,
+                            sample_unc=sample_unc,
+                            phase=phase,
                         )
                     except Exception as surprise_ex:
                         log_message(f"[chunk-surprise] step {step} failed: {surprise_ex}", log_file)
                     prev_chunk = chunk_arr.copy()
-                    if chunk_nomem is not None:
-                        prev_chunk_nomem = chunk_nomem.copy()
                     if curr_proj is not None:
                         prev_proj = curr_proj
                     if chunk_viz is not None:
@@ -1049,8 +1050,11 @@ def run_episode(
                     info=info,
                     chunk_metrics=surprise_metrics,
                     vlm_metrics=vlm_metrics,
+                    sample_unc=sample_unc,
                     mem_delta_l1=mem_delta_step,
                     action_chunk=chunk_arr,
+                    phase=phase,
+                    importance_window=int(getattr(cfg, "phase_importance_window", 1)),
                 )
 
             if success_now:
@@ -1099,9 +1103,18 @@ def run_episode(
     if chunk_viz is not None:
         chunk_viz.end_episode()
     if surprise_tracker is not None:
-        # Prefer scene render (matches rollout video left panel); fall back to top cam.
-        frames_for_plot = scene_frames if scene_frames else top_frames
-        plot_path = surprise_tracker.end_episode(sim_frames=frames_for_plot)
+        # Align strip with phase/metrics (query-time obs). Fall back to post-step
+        # video frames, then top cam.
+        if query_scene_frames:
+            frames_for_plot = query_scene_frames
+        elif scene_frames:
+            frames_for_plot = scene_frames
+        else:
+            frames_for_plot = top_frames
+        plot_path = surprise_tracker.end_episode(
+            sim_frames=frames_for_plot,
+            success_once=success_once,
+        )
         if plot_path is not None:
             log_message(f"[chunk-surprise] L2+BID+VLM plot: {plot_path.figure}", log_file)
 
@@ -1120,8 +1133,6 @@ def _build_header_panel(cfg: GenerateConfig, episode_timeout: Optional[int] = No
             mem_line = f"[green]on[/]  · {cfg.num_mem_tokens} tokens · EMA α={cfg.ema_alpha} (auto)"
         else:
             mem_line = f"[green]on[/]  · {cfg.num_mem_tokens} tokens · TBPTT (auto)"
-        if cfg.dual_forward_memory:
-            mem_line += " · [cyan]dual-forward ablation[/]"
     else:
         mem_line = "[dim]off[/]"
 
@@ -1207,7 +1218,9 @@ def main(cfg: GenerateConfig) -> None:
     )
     log_message(f"Chunk surprise logging: {cfg.log_chunk_surprise}", log_file)
     log_message(
-        f"Dual forward (mem vs no-mem): {cfg.dual_forward_memory}",
+        f"Action samples: N={cfg.num_action_samples} "
+        f"noise_std={cfg.action_sample_noise_std} "
+        f"dim_weights={cfg.action_sample_dim_weights}",
         log_file,
     )
 
@@ -1249,6 +1262,7 @@ def main(cfg: GenerateConfig) -> None:
         )
 
     surprise_tracker = None
+    surprise_root = None
     if cfg.log_chunk_surprise:
         if cfg.chunk_viz_dir is not None:
             surprise_root = os.path.join(cfg.chunk_viz_dir, "l2_metrics")
@@ -1259,25 +1273,15 @@ def main(cfg: GenerateConfig) -> None:
         surprise_tracker = ChunkSurpriseTracker(
             output_dir=surprise_root,
             bid_rho=cfg.bid_rho,
-            dual_memory=bool(cfg.dual_forward_memory and cfg.use_memory),
-        )
-        dual_note = (
-            " · dual mem vs no-mem overlay"
-            if (cfg.dual_forward_memory and cfg.use_memory)
-            else ""
+            importance_window=int(cfg.phase_importance_window),
         )
         log_message(
             f"Chunk L2+BID+VLM plots dir: {surprise_root} "
-            f"(bid_rho={cfg.bid_rho}{dual_note})",
+            f"(bid_rho={cfg.bid_rho}, phase_window={cfg.phase_importance_window})",
             log_file,
         )
         console.print(
             f"  [bold cyan]L2+BID+VLM plots:[/] [dim]{surprise_root}/episode_XXX/epXXX_l2.png[/]"
-            + (
-                " [dim](mem vs no-mem dual forward)[/]"
-                if (cfg.dual_forward_memory and cfg.use_memory)
-                else ""
-            )
         )
 
     dataset_writer = None
@@ -1509,6 +1513,29 @@ def main(cfg: GenerateConfig) -> None:
     # see a `Success rate: ...` line. Indent matches the file-log block.
     console.print(f"  Success rate:     {mean:.4f} ± {se:.4f} ({k}/{n})  [SE = std/sqrt(N)]")
 
+    # Run-level chunk-surprise summary (CSV table + overview figure).
+    if surprise_root is not None:
+        try:
+            summary = write_chunk_surprise_run_summary(
+                surprise_root,
+                successes=successes,
+                env_id=cfg.env_id,
+            )
+            if summary is not None:
+                log_message(
+                    f"[chunk-surprise] run summary: {summary.figure} | "
+                    f"{summary.episodes_csv} | {summary.overall_csv}",
+                    log_file,
+                )
+                console.print(
+                    f"  [bold cyan]Surprise summary:[/] [dim]{summary.figure}[/]\n"
+                    f"    [dim]episodes table: {summary.episodes_csv}[/]\n"
+                    f"    [dim]overall table:  {summary.overall_csv}[/]"
+                )
+        except Exception as summary_ex:
+            log_message(f"[chunk-surprise] run summary failed: {summary_ex}", log_file)
+            console.print(f"  [yellow]Surprise summary failed:[/] {summary_ex}")
+
     if cfg.use_wandb:
         wandb.log({
             f"final_success_rate/{cfg.env_id}": mean,
@@ -1517,6 +1544,8 @@ def main(cfg: GenerateConfig) -> None:
         })
 
     # Cleanup
+    if dataset_writer is not None:
+        dataset_writer.close()
     env.close()
     log_file.close()
 

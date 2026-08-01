@@ -14,6 +14,11 @@ from typing import Any, Optional, Union
 import numpy as np
 import torch
 
+from experiments.robot.mikasa_robo.mikasa_phase import (
+    auto_label_importance,
+    resolve_mikasa_phase,
+)
+
 
 def _to_jsonable(x: Any):
     """конвертация в jsonчик"""
@@ -46,6 +51,7 @@ def _pick_scalar(info: Any, key: str):
         return None
     return v
 
+
 class EpisodeDatasetWriter:
     """Write step-level + episode-level datasets for surprise/event analysis."""
 
@@ -63,6 +69,8 @@ class EpisodeDatasetWriter:
         "success_once_so_far",
         "language_instruction",
         "info_phase",
+        "phase_changed",
+        "important",
         "info_stage",
         "info_render_step",
         "action_x",
@@ -118,6 +126,10 @@ class EpisodeDatasetWriter:
         self._episodes_writer = csv.DictWriter(self._episodes_csv, fieldnames=self.EPISODE_FIELDS)
         self._episodes_writer.writeheader()
 
+        self._ep_phases: dict[int, list[Optional[str]]] = {}
+        self._ep_pending_rows: dict[int, list[dict]] = {}
+        self._importance_window = int(getattr(cfg, "phase_importance_window", 1))
+
         meta = {
             "env_id": getattr(cfg, "env_id", None),
             "pretrained_checkpoint": getattr(cfg, "pretrained_checkpoint", None),
@@ -127,8 +139,32 @@ class EpisodeDatasetWriter:
             "use_memory": bool(getattr(cfg, "use_memory", False)),
             "bid_rho": float(getattr(cfg, "bid_rho", 0.5)),
             "num_images_in_input": int(getattr(cfg, "num_images_in_input", 2)),
+            "phase_importance_window": self._importance_window,
         }
         self.metadata_path.write_text(json.dumps(meta, indent=2, sort_keys=True))
+
+    def _flush_episode_steps(self, episode_idx: int, importance_window: Optional[int] = None) -> None:
+        ep = int(episode_idx)
+        rows = self._ep_pending_rows.pop(ep, [])
+        phases = self._ep_phases.pop(ep, [])
+        if not rows:
+            return
+        window = self._importance_window if importance_window is None else int(importance_window)
+        # Align phase list length to rows (by step order).
+        phase_seq = []
+        for row in rows:
+            s = int(row["step"])
+            ph = phases[s] if s < len(phases) else row.get("info_phase")
+            phase_seq.append(ph)
+        changed_arr, important_arr = auto_label_importance(phase_seq, window=window)
+        for i, row in enumerate(rows):
+            row["phase_changed"] = int(changed_arr[i])
+            row["important"] = int(important_arr[i])
+            self._steps_writer.writerow(row)
+            payload = dict(row)
+            self._steps_jsonl.write(json.dumps(payload, sort_keys=True) + "\n")
+        self._steps_csv.flush()
+        self._steps_jsonl.flush()
 
     def record_step(
         self,
@@ -148,14 +184,41 @@ class EpisodeDatasetWriter:
         info: Any,
         chunk_metrics: Any = None,
         vlm_metrics: Any = None,
+        sample_unc: Any = None,
         mem_delta_l1: Optional[float] = None,
         action_chunk: Optional[np.ndarray] = None,
+        phase: Optional[str] = None,
+        importance_window: Optional[int] = None,
+        env: Any = None,
     ) -> None:
         action = np.asarray(action, dtype=np.float64).reshape(-1)
 
+        if phase is None:
+            phase = resolve_mikasa_phase(env, info)
+        if phase is None:
+            phase = (
+                _pick_scalar(info, "phase")
+                or _pick_scalar(info, "curriculum_phase")
+                or _pick_scalar(info, "task_phase")
+            )
+            if phase is not None:
+                phase = str(phase)
+
+        ep = int(episode_idx)
+        phases = self._ep_phases.setdefault(ep, [])
+        while len(phases) < int(step):
+            phases.append(None)
+        if len(phases) == int(step):
+            phases.append(phase)
+        else:
+            phases[int(step)] = phase
+
+        if importance_window is not None:
+            self._importance_window = int(importance_window)
+
         row = {
             "env_id": env_id,
-            "episode_idx": int(episode_idx),
+            "episode_idx": ep,
             "episode_seed": int(episode_seed),
             "step": int(step),
             "reward": float(reward),
@@ -166,9 +229,9 @@ class EpisodeDatasetWriter:
             "success_now": int(bool(success_now)),
             "success_once_so_far": int(bool(success_once_so_far)),
             "language_instruction": language_instruction,
-            "info_phase": _pick_scalar(info, "phase")
-            or _pick_scalar(info, "curriculum_phase")
-            or _pick_scalar(info, "task_phase"),
+            "info_phase": phase,
+            "phase_changed": 0,
+            "important": 0,
             "info_stage": _pick_scalar(info, "stage") or _pick_scalar(info, "mode"),
             "info_render_step": _pick_scalar(info, "render_step") or _pick_scalar(info, "step"),
             "action_x": float(action[0]),
@@ -193,17 +256,11 @@ class EpisodeDatasetWriter:
             "mem_delta_l1": None if mem_delta_l1 is None else float(mem_delta_l1),
             "info_json": json.dumps(_to_jsonable(info), sort_keys=True),
         }
-
-        self._steps_writer.writerow(row)
-        self._steps_csv.flush()
-
-        payload = dict(row)
-        payload["info"] = _to_jsonable(info)
         if action_chunk is not None:
-            payload["action_chunk"] = _to_jsonable(action_chunk)
+            row["_action_chunk"] = _to_jsonable(action_chunk)
+            row["_info"] = _to_jsonable(info)
 
-        self._steps_jsonl.write(json.dumps(payload, sort_keys=True) + "\n")
-        self._steps_jsonl.flush()
+        self._ep_pending_rows.setdefault(ep, []).append(row)
 
     def record_episode(
         self,
@@ -215,6 +272,39 @@ class EpisodeDatasetWriter:
         ep_stats: dict,
         video_path: Optional[str] = None,
     ) -> None:
+        # Flush step rows with full-episode importance labels (±window around transitions).
+        pending = self._ep_pending_rows.get(int(episode_idx), [])
+        enriched = []
+        for row in pending:
+            out = {k: v for k, v in row.items() if not k.startswith("_")}
+            payload = dict(out)
+            if "_info" in row:
+                payload["info"] = row["_info"]
+            if "_action_chunk" in row:
+                payload["action_chunk"] = row["_action_chunk"]
+            enriched.append((out, payload))
+
+        phases = self._ep_phases.get(int(episode_idx), [])
+        phase_seq = []
+        for out, _ in enriched:
+            s = int(out["step"])
+            ph = phases[s] if s < len(phases) else out.get("info_phase")
+            phase_seq.append(ph)
+        changed_arr, important_arr = auto_label_importance(
+            phase_seq, window=self._importance_window
+        )
+        for i, (out, payload) in enumerate(enriched):
+            out["phase_changed"] = int(changed_arr[i])
+            out["important"] = int(important_arr[i])
+            payload["phase_changed"] = out["phase_changed"]
+            payload["important"] = out["important"]
+            self._steps_writer.writerow(out)
+            self._steps_jsonl.write(json.dumps(payload, sort_keys=True) + "\n")
+        self._steps_csv.flush()
+        self._steps_jsonl.flush()
+        self._ep_pending_rows.pop(int(episode_idx), None)
+        self._ep_phases.pop(int(episode_idx), None)
+
         row = {
             "env_id": env_id,
             "episode_idx": int(episode_idx),
@@ -229,8 +319,8 @@ class EpisodeDatasetWriter:
         self._episodes_csv.flush()
 
     def close(self) -> None:
-        for f in (self._steps_csv, self._steps_jsonl, self._episodes_csv):
-            try:
-                f.close()
-            except Exception:
-                pass
+        for ep in list(self._ep_pending_rows.keys()):
+            self._flush_episode_steps(ep)
+        self._steps_csv.close()
+        self._steps_jsonl.close()
+        self._episodes_csv.close()

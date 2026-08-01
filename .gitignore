@@ -188,3 +188,5 @@ eval_results_summary*.csv
 # Pre-release verification harness. Not published: it hardcodes the strings it scans
 # the tree for. Run it from a local checkout with `python -m pytest release_checks/ -q`.
 release_checks/
+
+chunk_surprise/
