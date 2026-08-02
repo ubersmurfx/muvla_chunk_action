@@ -31,12 +31,47 @@ from typing import Optional, Sequence, Union
 
 import numpy as np
 
+from experiments.robot.mikasa_robo.chunk_metrics_extra import (
+    ChunkMetricCalibration,
+    compute_chunk_pair_extras,
+    cumulative_features,
+)
 from experiments.robot.mikasa_robo.mikasa_phase import (
+    PHASE_COLORS,
     auto_label_importance,
     overlay_phases_on_axes,
 )
 
 ArrayLike = Union[np.ndarray, Sequence[float]]
+
+# The only public metric schema. Keep every writer and reader tied to this tuple.
+METRIC_COLUMNS = (
+    "overlap_l2_mean",
+    "bid_lb",
+    "vlm_l2_top",
+    "causal_z_exec_l2",
+    "cusum_exec_l2",
+    "ema_dev_exec_l2",
+    "memory_cos_dist",
+    "memory_l2",
+    "a7_cos_trans",
+    "a14_trans",
+    "a15_rot",
+    "a16_grip",
+)
+ID_COLUMNS = ("step", "phase", "phase_changed", "important")
+EPISODE_CSV_COLUMNS = list(ID_COLUMNS + METRIC_COLUMNS)
+BID_RHO = 0.5
+
+# Metrics that only a live rollout can produce (they need the projected vision patches,
+# which traces do not store).
+LIVE_ONLY_COLUMNS = ("vlm_l2_top",)
+MEMORY_COLUMNS = ("memory_cos_dist", "memory_l2")
+
+# Cumulative detectors are derived from a whole-episode series, not from a single pair.
+CUMULATIVE_COLUMNS = ("causal_z_exec_l2", "cusum_exec_l2", "ema_dev_exec_l2")
+
+CUMULATIVE_BASE_SIGNAL = "exec_l2"
 
 
 def _as_chunk(action_chunk: ArrayLike, action_dim: int = 7) -> np.ndarray:
@@ -88,23 +123,23 @@ class ChunkOverlapMetrics:
 
     Compares C_{t-1}[k] with C_t[k-1] for k=1..H-1 (aligned overlap).
 
-    L2 fields use an unweighted mean/max over overlap pairs.
-    BID fields follow Bidirectional Decoding backward coherence:
+    ``overlap_l2_mean`` is the unweighted mean over overlap pairs. ``bid_lb`` follows
+    Bidirectional Decoding backward coherence with the fixed rho=0.5:
 
         L_B = sum_{tau=0}^{H-2}  rho^tau * || C_t[tau] - C_{t-1}[tau+1] ||_2
 
-    with default rho=0.5 (near-horizon steps weighted more heavily).
+    The a7/a14/a15/a16 fields cover what a raw L2 cannot see: translation *direction*
+    irrespective of magnitude, and the physical gap in metres / radians after the
+    controller preprocessing. See chunk_metrics_extra.ChunkExtraMetrics.
     """
 
     overlap_l2_mean: float
-    overlap_l2_max: float
-    overlap_xyz_mean: float
-    overlap_grip_mean: float
     exec_l2: float
     bid_lb: float
-    bid_lb_xyz: float
-    bid_lb_grip: float
-    bid_rho: float
+    a7_cos_trans: float
+    a14_trans: float
+    a15_rot: float
+    a16_grip: float
 
 
 @dataclass
@@ -116,18 +151,24 @@ class VlmPatchSurpriseMetrics:
     [top patches | wrist patches].
     """
 
-    vlm_l2_all: float
     vlm_l2_top: float
-    vlm_l2_wrist: float
     num_patches: int
     num_images: int
+
+
+@dataclass
+class MemoryTokenMetrics:
+    """Mean token-wise change between consecutive effective memory states."""
+
+    memory_cos_dist: float
+    memory_l2: float
 
 
 def compute_chunk_overlap_metrics(
     prev_chunk: ArrayLike,
     curr_chunk: ArrayLike,
     *,
-    rho: float = 0.5,
+    calibration: Optional[ChunkMetricCalibration] = None,
 ) -> ChunkOverlapMetrics:
     """Measure how much the predicted plan shifted between two RH steps."""
     prev = _as_chunk(prev_chunk)
@@ -137,36 +178,25 @@ def compute_chunk_overlap_metrics(
 
     H = prev.shape[0]
     l2s: list[float] = []
-    xyzs: list[float] = []
-    grips: list[float] = []
     bid_lb = 0.0
-    bid_lb_xyz = 0.0
-    bid_lb_grip = 0.0
     for k in range(1, H):
         tau = k - 1
-        w = float(rho) ** tau
+        w = BID_RHO ** tau
         diff = prev[k] - curr[k - 1]
         l2 = float(np.linalg.norm(diff))
-        xyz = float(np.linalg.norm(diff[:3]))
-        grip = float(abs(diff[6]))
         l2s.append(l2)
-        xyzs.append(xyz)
-        grips.append(grip)
         bid_lb += w * l2
-        bid_lb_xyz += w * xyz
-        bid_lb_grip += w * grip
 
     exec_l2 = float(np.linalg.norm(prev[0] - curr[0]))
+    extras = compute_chunk_pair_extras(prev, curr, calibration)
     return ChunkOverlapMetrics(
         overlap_l2_mean=float(np.mean(l2s)) if l2s else 0.0,
-        overlap_l2_max=float(np.max(l2s)) if l2s else 0.0,
-        overlap_xyz_mean=float(np.mean(xyzs)) if xyzs else 0.0,
-        overlap_grip_mean=float(np.mean(grips)) if grips else 0.0,
         exec_l2=exec_l2,
         bid_lb=float(bid_lb),
-        bid_lb_xyz=float(bid_lb_xyz),
-        bid_lb_grip=float(bid_lb_grip),
-        bid_rho=float(rho),
+        a7_cos_trans=extras.a7_cos_trans,
+        a14_trans=extras.a14_trans,
+        a15_rot=extras.a15_rot,
+        a16_grip=extras.a16_grip,
     )
 
 
@@ -196,89 +226,37 @@ def compute_vlm_patch_surprise(
         )
     n_per = n_patches // int(num_images)
 
-    def _mean_l2(a: np.ndarray, b: np.ndarray) -> float:
-        return float(np.linalg.norm(a.mean(axis=0) - b.mean(axis=0)))
-
-    vlm_all = _mean_l2(prev, curr)
-    vlm_top = _mean_l2(prev[:n_per], curr[:n_per])
-    if int(num_images) > 1:
-        vlm_wrist = _mean_l2(prev[n_per : 2 * n_per], curr[n_per : 2 * n_per])
-    else:
-        vlm_wrist = float("nan")
+    vlm_top = float(np.linalg.norm(
+        prev[:n_per].mean(axis=0) - curr[:n_per].mean(axis=0)
+    ))
 
     return VlmPatchSurpriseMetrics(
-        vlm_l2_all=vlm_all,
         vlm_l2_top=vlm_top,
-        vlm_l2_wrist=vlm_wrist,
         num_patches=int(n_patches),
         num_images=int(num_images),
     )
 
 
-@dataclass
-class ActionSampleUncertaintyMetrics:
-    """Disagreement across N sampled action chunks at the same observation.
-
-    Chunks share the same backbone features; only head-input noise (or other
-    stochasticity) differs. This is a predictive-uncertainty *proxy*, not a
-    calibrated p(error).
-
-        sample_std_*     — L2 of per-dim std across samples, then agg over horizon
-        sample_maxgap_*  — max pairwise L2 between any two samples
-    """
-
-    sample_std_mean: float
-    sample_std_exec: float
-    sample_std_xyz_mean: float
-    sample_maxgap_mean: float
-    sample_maxgap_exec: float
-    num_samples: int
-
-
-def compute_action_sample_metrics(
-    chunks: ArrayLike,
-    *,
-    dim_weights: Optional[ArrayLike] = None,
-) -> ActionSampleUncertaintyMetrics:
-    """Std / max-gap disagreement over sampled action chunks.
-
-    Args:
-        chunks: array ``(N, H, 7)`` with N >= 2 samples.
-        dim_weights: optional length-7 weights applied to action dims before
-            norms (e.g. down-weight gripper). Default: all ones.
-    """
-    stacked = np.asarray(chunks, dtype=np.float64)
-    if stacked.ndim != 3:
-        raise ValueError(f"expected (N, H, D) chunks, got {stacked.shape}")
-    n, h, d = stacked.shape
-    if n < 2:
-        raise ValueError("need >= 2 sampled chunks")
-    if dim_weights is None:
-        w = np.ones(d, dtype=np.float64)
-    else:
-        w = np.asarray(dim_weights, dtype=np.float64).reshape(-1)
-        if w.shape[0] != d:
-            raise ValueError(f"dim_weights length {w.shape[0]} != action dim {d}")
-    weighted = stacked * w.reshape(1, 1, d)
-
-    # Per-slot std across samples → L2 over action dims.
-    std_per_dim = weighted.std(axis=0)  # (H, 7)
-    std_l2 = np.linalg.norm(std_per_dim, axis=1)
-    std_xyz = np.linalg.norm(std_per_dim[:, :3], axis=1)
-
-    maxgap = np.zeros(h, dtype=np.float64)
-    for i in range(n):
-        for j in range(i + 1, n):
-            diff = weighted[i] - weighted[j]
-            np.maximum(maxgap, np.linalg.norm(diff, axis=1), out=maxgap)
-
-    return ActionSampleUncertaintyMetrics(
-        sample_std_mean=float(std_l2.mean()),
-        sample_std_exec=float(std_l2[0]),
-        sample_std_xyz_mean=float(std_xyz.mean()),
-        sample_maxgap_mean=float(maxgap.mean()),
-        sample_maxgap_exec=float(maxgap[0]),
-        num_samples=int(n),
+def compute_memory_token_metrics(prev_memory: ArrayLike, curr_memory: ArrayLike) -> MemoryTokenMetrics:
+    """Mean per-token cosine distance and L2 between effective memory states."""
+    prev = np.asarray(prev_memory, dtype=np.float64)
+    curr = np.asarray(curr_memory, dtype=np.float64)
+    if prev.ndim == 3 and prev.shape[0] == 1:
+        prev = prev[0]
+    if curr.ndim == 3 and curr.shape[0] == 1:
+        curr = curr[0]
+    if prev.ndim != 2 or curr.ndim != 2 or prev.shape != curr.shape:
+        raise ValueError(f"expected equal (num_tokens, hidden_dim) memory states, got {prev.shape} / {curr.shape}")
+    prev_norm = np.linalg.norm(prev, axis=1)
+    curr_norm = np.linalg.norm(curr, axis=1)
+    denom = prev_norm * curr_norm
+    cos = np.divide(np.einsum("ij,ij->i", prev, curr), denom,
+                    out=np.zeros_like(denom), where=denom > 0)
+    cos_dist = 1.0 - np.clip(cos, -1.0, 1.0)
+    cos_dist[(prev_norm == 0) & (curr_norm == 0)] = 0.0
+    return MemoryTokenMetrics(
+        memory_cos_dist=float(cos_dist.mean()),
+        memory_l2=float(np.linalg.norm(curr - prev, axis=1).mean()),
     )
 
 
@@ -286,28 +264,22 @@ def format_chunk_overlap_log(
     step: int,
     metrics: ChunkOverlapMetrics,
     vlm: Optional[VlmPatchSurpriseMetrics] = None,
-    sample_unc: Optional[ActionSampleUncertaintyMetrics] = None,
+    memory: Optional[MemoryTokenMetrics] = None,
 ) -> str:
     msg = (
         f"[chunk-surprise] step={step} "
         f"overlap_l2_mean={metrics.overlap_l2_mean:.6f} "
-        f"overlap_l2_max={metrics.overlap_l2_max:.6f} "
-        f"overlap_xyz_mean={metrics.overlap_xyz_mean:.6f} "
-        f"overlap_grip_mean={metrics.overlap_grip_mean:.6f} "
-        f"exec_l2={metrics.exec_l2:.6f} "
         f"bid_lb={metrics.bid_lb:.6f} "
-        f"bid_lb_xyz={metrics.bid_lb_xyz:.6f} "
-        f"bid_lb_grip={metrics.bid_lb_grip:.6f} "
-        f"bid_rho={metrics.bid_rho:.2f}"
+        f"a7_cos_trans={metrics.a7_cos_trans:.6f} "
+        f"a14_trans={metrics.a14_trans:.6f} "
+        f"a15_rot={metrics.a15_rot:.6f} "
+        f"a16_grip={metrics.a16_grip:.6f}"
     )
-    if sample_unc is not None:
-        del sample_unc
     if vlm is not None:
-        msg += (
-            f" vlm_l2_all={vlm.vlm_l2_all:.6f} "
-            f"vlm_l2_top={vlm.vlm_l2_top:.6f} "
-            f"vlm_l2_wrist={vlm.vlm_l2_wrist:.6f}"
-        )
+        msg += f" vlm_l2_top={vlm.vlm_l2_top:.6f}"
+    if memory is not None:
+        msg += (f" memory_cos_dist={memory.memory_cos_dist:.6f} "
+                f"memory_l2={memory.memory_l2:.6f}")
     return msg
 
 
@@ -324,23 +296,16 @@ def _append_optional_metric_lists(
 ) -> None:
     nan = float("nan")
     if metrics is None:
-        lists["l2_mean"].append(nan)
-        lists["l2_max"].append(nan)
-        lists["xyz_mean"].append(nan)
-        lists["grip_mean"].append(nan)
-        lists["exec_l2"].append(nan)
-        lists["bid_lb"].append(nan)
-        lists["bid_lb_xyz"].append(nan)
-        lists["bid_lb_grip"].append(nan)
+        for key in lists:
+            lists[key].append(nan)
     else:
         lists["l2_mean"].append(float(metrics.overlap_l2_mean))
-        lists["l2_max"].append(float(metrics.overlap_l2_max))
-        lists["xyz_mean"].append(float(metrics.overlap_xyz_mean))
-        lists["grip_mean"].append(float(metrics.overlap_grip_mean))
         lists["exec_l2"].append(float(metrics.exec_l2))
         lists["bid_lb"].append(float(metrics.bid_lb))
-        lists["bid_lb_xyz"].append(float(metrics.bid_lb_xyz))
-        lists["bid_lb_grip"].append(float(metrics.bid_lb_grip))
+        lists["a7_cos_trans"].append(float(metrics.a7_cos_trans))
+        lists["a14_trans"].append(float(metrics.a14_trans))
+        lists["a15_rot"].append(float(metrics.a15_rot))
+        lists["a16_grip"].append(float(metrics.a16_grip))
 
 
 def _to_uint8_rgb_frame(frame: ArrayLike) -> np.ndarray:
@@ -440,11 +405,15 @@ def select_frames_for_steps(
 
 
 class ChunkSurpriseTracker:
-    """Collect per-step chunk + VLM metrics and plot one figure per episode.
+    """Collect the canonical 12 metrics and plot one figure per episode.
 
     Metrics:
       - overlap L2 / BID L_B on action chunks (RH overlap)
-      - vlm_l2_{all,top,wrist} on projected vision patches
+      - vlm_l2_top on top-view projected vision patches
+      - memory_cos_dist / memory_l2 on consecutive effective memory states
+      - a7_cos_trans / a14_trans / a15_rot / a16_grip — direction and physical (controller
+        space) disagreement of the same overlap
+      - causal_z / cusum / ema_dev on the exec_l2 series, written at end_episode
     Step 0 has no previous step → NaN for temporal / VLM metrics.
     """
 
@@ -453,12 +422,10 @@ class ChunkSurpriseTracker:
         output_dir: Union[str, Path],
         *,
         dpi: int = 120,
-        bid_rho: float = 0.5,
         importance_window: int = 1,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.dpi = dpi
-        self.bid_rho = float(bid_rho)
         self.importance_window = int(importance_window)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self._episode_idx: Optional[int] = None
@@ -466,9 +433,9 @@ class ChunkSurpriseTracker:
         self._steps: list[int] = []
         self._phases: list[Optional[str]] = []
         self._mem: dict[str, list[float]] = {}
-        self._vlm_all: list[float] = []
         self._vlm_top: list[float] = []
-        self._vlm_wrist: list[float] = []
+        self._memory_cos_dist: list[float] = []
+        self._memory_l2: list[float] = []
         self._plot_paths: list[EpisodeL2PlotPath] = []
         self._reset_series()
 
@@ -476,22 +443,21 @@ class ChunkSurpriseTracker:
     def _empty_metric_lists() -> dict[str, list[float]]:
         return {
             "l2_mean": [],
-            "l2_max": [],
-            "xyz_mean": [],
-            "grip_mean": [],
             "exec_l2": [],
             "bid_lb": [],
-            "bid_lb_xyz": [],
-            "bid_lb_grip": [],
+            "a7_cos_trans": [],
+            "a14_trans": [],
+            "a15_rot": [],
+            "a16_grip": [],
         }
 
     def _reset_series(self) -> None:
         self._steps = []
         self._phases = []
         self._mem = self._empty_metric_lists()
-        self._vlm_all = []
         self._vlm_top = []
-        self._vlm_wrist = []
+        self._memory_cos_dist = []
+        self._memory_l2 = []
 
     def begin_episode(self, episode_idx: int) -> None:
         self._episode_idx = int(episode_idx)
@@ -504,10 +470,9 @@ class ChunkSurpriseTracker:
         step_idx: int,
         metrics: Optional[ChunkOverlapMetrics] = None,
         vlm: Optional[VlmPatchSurpriseMetrics] = None,
-        sample_unc: Optional[ActionSampleUncertaintyMetrics] = None,
+        memory: Optional[MemoryTokenMetrics] = None,
         phase: Optional[str] = None,
     ) -> None:
-        del sample_unc  # action-sample unc removed from surprise pipeline
         if self._episode_idx is None:
             raise RuntimeError("call begin_episode() before record()")
         self._steps.append(int(step_idx))
@@ -515,13 +480,15 @@ class ChunkSurpriseTracker:
         nan = float("nan")
         _append_optional_metric_lists(metrics, self._mem)
         if vlm is None:
-            self._vlm_all.append(nan)
             self._vlm_top.append(nan)
-            self._vlm_wrist.append(nan)
         else:
-            self._vlm_all.append(float(vlm.vlm_l2_all))
             self._vlm_top.append(float(vlm.vlm_l2_top))
-            self._vlm_wrist.append(float(vlm.vlm_l2_wrist))
+        if memory is None:
+            self._memory_cos_dist.append(nan)
+            self._memory_l2.append(nan)
+        else:
+            self._memory_cos_dist.append(float(memory.memory_cos_dist))
+            self._memory_l2.append(float(memory.memory_l2))
 
     def end_episode(
         self,
@@ -543,16 +510,22 @@ class ChunkSurpriseTracker:
 
         steps = np.asarray(self._steps, dtype=np.int64)
         l2_mean = np.asarray(self._mem["l2_mean"], dtype=np.float64)
-        l2_max = np.asarray(self._mem["l2_max"], dtype=np.float64)
-        xyz_mean = np.asarray(self._mem["xyz_mean"], dtype=np.float64)
-        grip_mean = np.asarray(self._mem["grip_mean"], dtype=np.float64)
         exec_l2 = np.asarray(self._mem["exec_l2"], dtype=np.float64)
         bid_lb = np.asarray(self._mem["bid_lb"], dtype=np.float64)
-        bid_lb_xyz = np.asarray(self._mem["bid_lb_xyz"], dtype=np.float64)
-        bid_lb_grip = np.asarray(self._mem["bid_lb_grip"], dtype=np.float64)
-        vlm_all = np.asarray(self._vlm_all, dtype=np.float64)
         vlm_top = np.asarray(self._vlm_top, dtype=np.float64)
-        vlm_wrist = np.asarray(self._vlm_wrist, dtype=np.float64)
+        memory_cos_dist = np.asarray(self._memory_cos_dist, dtype=np.float64)
+        memory_l2 = np.asarray(self._memory_l2, dtype=np.float64)
+        a7_cos_trans = np.asarray(self._mem["a7_cos_trans"], dtype=np.float64)
+        a14_trans = np.asarray(self._mem["a14_trans"], dtype=np.float64)
+        a15_rot = np.asarray(self._mem["a15_rot"], dtype=np.float64)
+        a16_grip = np.asarray(self._mem["a16_grip"], dtype=np.float64)
+
+        # Causal cumulative detectors on exec_l2 — the signal that localised the phase
+        # boundary best in the offline study (see chunk_metrics_extra.cumulative_features).
+        cum = cumulative_features(exec_l2)
+        causal_z = cum["causal_z"]
+        cusum = cum["cusum"]
+        ema_dev = cum["ema_dev"]
 
         step_frames: list[np.ndarray] = []
         if sim_frames:
@@ -563,9 +536,9 @@ class ChunkSurpriseTracker:
         thumbs = build_square_thumbs(step_frames, size=frame_thumb_h) if step_frames else []
         has_strip = bool(thumbs) and len(thumbs) == len(steps)
 
-        n_metric = 4
-        height_ratios = [1.0] * 4
-        figsize = (12.0, 11.0)
+        n_metric = 6
+        height_ratios = [1.0] * n_metric
+        figsize = (12.0, 16.0)
 
         n_panels = n_metric + (1 if has_strip else 0)
         if has_strip:
@@ -581,23 +554,17 @@ class ChunkSurpriseTracker:
         )
         if n_panels == 1:
             axes = [axes]
-        ax0, ax1, ax2, ax3 = axes[0], axes[1], axes[2], axes[3]
+        ax0, ax1, ax2, ax3, ax4, ax5 = axes[:n_metric]
         ax_img = axes[-1] if has_strip else None
 
         ax0.plot(
             steps, l2_mean, "-o", color="C0", markersize=5, linewidth=2,
             label="full L2 mean (7D)",
         )
-        ax0.plot(
-            steps, xyz_mean, "-s", color="C3", markersize=4, linewidth=2,
-            label="xyz L2 mean",
-        )
-        ax0.plot(steps, l2_max, "--", color="C1", alpha=0.6, linewidth=1.2, label="full L2 max")
-        ax0.plot(steps, exec_l2, ":", color="C2", alpha=0.8, linewidth=1.5, label="exec L2 (chunk[0])")
         ax0.set_ylabel("overlap L2")
         ax0.grid(True, alpha=0.3)
         ax0.set_title(
-            f"Episode {self._episode_idx:03d} · chunk surprise (BID ρ={self.bid_rho})",
+            f"Episode {self._episode_idx:03d} · canonical metrics (BID ρ={BID_RHO})",
             fontsize=11,
         )
 
@@ -605,38 +572,70 @@ class ChunkSurpriseTracker:
             steps, bid_lb, "-o", color="C0", markersize=5, linewidth=2,
             label=r"BID $\mathcal{L}_B$ (7D)",
         )
-        ax1.plot(
-            steps, bid_lb_xyz, "-s", color="C3", markersize=4, linewidth=2,
-            label=r"BID $\mathcal{L}_B$ xyz",
-        )
         ax1.set_ylabel(r"BID $\mathcal{L}_B$")
         ax1.grid(True, alpha=0.3)
         ax1.legend(loc="upper right", fontsize=8)
 
-        ax2.plot(steps, vlm_all, "-o", color="C0", markersize=5, linewidth=2, label="VLM L2 all")
-        ax2.plot(steps, vlm_top, "-s", color="C3", markersize=4, linewidth=2, label="VLM L2 top")
-        ax2.plot(steps, vlm_wrist, "-^", color="C2", markersize=4, linewidth=1.5, label="VLM L2 wrist")
+        ax2.plot(steps, vlm_top, "-o", color="C3", markersize=5, linewidth=2, label="VLM L2 top")
         ax2.set_ylabel("VLM patch L2")
         ax2.grid(True, alpha=0.3)
         ax2.legend(loc="upper right", fontsize=8)
 
-        ax3.plot(steps, grip_mean, "-o", color="C4", markersize=5, linewidth=2, label="gripper |Δ| mean")
-        ax3.plot(steps, bid_lb_grip, "-^", color="C5", markersize=4, linewidth=1.5, label=r"BID $\mathcal{L}_B$ grip")
-        if not has_strip:
-            ax3.set_xlabel("frame / step T")
-        ax3.set_ylabel("|Δ gripper|")
-        ax3.set_ylim(bottom=-0.02)
+        ax3.plot(steps, memory_cos_dist, "-o", color="C4", markersize=5, linewidth=2,
+                 label="memory cosine distance")
+        ax3.set_ylabel("memory cosine")
         ax3.grid(True, alpha=0.3)
-        ax3.legend(loc="upper right", fontsize=8)
+        ax3_l2 = ax3.twinx()
+        ax3_l2.plot(steps, memory_l2, "-s", color="C5", markersize=4, linewidth=1.5,
+                    label="memory token L2")
+        ax3_l2.set_ylabel("memory L2")
+        h3, l3 = ax3.get_legend_handles_labels()
+        h3l, l3l = ax3_l2.get_legend_handles_labels()
+        ax3.legend(h3 + h3l, l3 + l3l, loc="upper right", fontsize=8)
+
+        # Physical disagreement after the controller preprocessing: a14/a15 are in units of
+        # sigma_p / sigma_R (1 ≈ 6.25 mm / 6.31 mrad), a7 is a direction distance in [0, 2].
+        ax4.plot(steps, a14_trans, "-o", color="C0", markersize=5, linewidth=2,
+                 label=r"a14_trans ($/\sigma_p$)")
+        ax4.plot(steps, a15_rot, "-s", color="C3", markersize=4, linewidth=2,
+                 label=r"a15_rot ($/\sigma_R$)")
+        ax4.plot(steps, a16_grip, "-d", color="C6", markersize=4, linewidth=1.5,
+                 label="a16_grip")
+        ax4.set_ylabel("physical gap")
+        ax4.grid(True, alpha=0.3)
+        ax4_dir = ax4.twinx()
+        ax4_dir.plot(steps, a7_cos_trans, "-^", color="C2", markersize=4, linewidth=1.5,
+                     alpha=0.85, label="a7_cos_trans")
+        ax4_dir.set_ylabel("cosine dist")
+        ax4_dir.set_ylim(-0.05, 2.05)
+        h4, l4 = ax4.get_legend_handles_labels()
+        h4d, l4d = ax4_dir.get_legend_handles_labels()
+        ax4.legend(h4 + h4d, l4 + l4d, loc="upper right", fontsize=8)
+
+        # Causal cumulative detectors on exec_l2 (online-capable phase-boundary signal).
+        ax5.plot(steps, causal_z, "-o", color="C0", markersize=5, linewidth=2, label="causal_z")
+        ax5.plot(steps, ema_dev, "-^", color="C2", markersize=4, linewidth=1.5, label="ema_dev")
+        ax5.axhline(1.5, color="#444444", linestyle="--", linewidth=1.0, alpha=0.7,
+                    label="z threshold 1.5")
+        ax5.set_ylabel("cumulative (exec_l2)")
+        ax5.grid(True, alpha=0.3)
+        ax5_cs = ax5.twinx()
+        ax5_cs.plot(steps, cusum, "-s", color="C3", markersize=4, linewidth=1.5,
+                    alpha=0.85, label="cusum")
+        ax5_cs.set_ylabel("CUSUM")
+        h5, l5 = ax5.get_legend_handles_labels()
+        h5c, l5c = ax5_cs.get_legend_handles_labels()
+        ax5.legend(h5 + h5c, l5 + l5c, loc="upper right", fontsize=8)
+        if not has_strip:
+            ax5.set_xlabel("frame / step T")
 
         # Phase overlays (cue / empty / manip) + transition lines.
-        phase_axes = [ax0, ax1, ax2, ax3]
+        phase_axes = [ax0, ax1, ax2, ax3, ax4, ax5]
         if has_strip and ax_img is not None:
             phase_axes.append(ax_img)
         if any(p is not None for p in self._phases):
             overlay_phases_on_axes(phase_axes, list(steps), self._phases, alpha=0.18)
             from matplotlib.patches import Patch
-            from experiments.robot.mikasa_robo.mikasa_phase import PHASE_COLORS
 
             present = []
             for p in self._phases:
@@ -674,10 +673,9 @@ class ChunkSurpriseTracker:
                 tick_idx = np.linspace(0, len(steps) - 1, num=min(20, len(steps)), dtype=int)
                 ax_img.set_xticks(list(steps[tick_idx]))
 
-        if has_strip:
-            fig.subplots_adjust(hspace=0.12, left=0.08, right=0.98, top=0.95, bottom=0.06)
-        else:
-            fig.tight_layout()
+        # tight_layout cannot handle the twinx axes on the physical / cumulative panels,
+        # so the margins are set explicitly; `right` leaves room for the twin y-labels.
+        fig.subplots_adjust(hspace=0.12, left=0.08, right=0.92, top=0.95, bottom=0.06)
 
         fig_path = self._ep_dir / f"ep{self._episode_idx:03d}_l2.png"
         fig.savefig(fig_path, dpi=self.dpi)
@@ -688,21 +686,16 @@ class ChunkSurpriseTracker:
             self._phases, window=self.importance_window
         )
         with csv_path.open("w") as f:
-            f.write(
-                "step,phase,phase_changed,important,"
-                "overlap_l2_mean,overlap_l2_max,overlap_xyz_mean,overlap_grip_mean,"
-                "exec_l2,bid_lb,bid_lb_xyz,bid_lb_grip,bid_rho,"
-                "vlm_l2_all,vlm_l2_top,vlm_l2_wrist\n"
-            )
+            f.write(",".join(EPISODE_CSV_COLUMNS) + "\n")
             for i, s in enumerate(steps):
                 ph = self._phases[i] if i < len(self._phases) else ""
                 ph_s = "" if ph is None else str(ph)
                 f.write(
                     f"{int(s)},{ph_s},{int(phase_changed[i])},{int(important[i])},"
-                    f"{l2_mean[i]:.8f},{l2_max[i]:.8f},{xyz_mean[i]:.8f},{grip_mean[i]:.8f},"
-                    f"{exec_l2[i]:.8f},{bid_lb[i]:.8f},{bid_lb_xyz[i]:.8f},{bid_lb_grip[i]:.8f},"
-                    f"{self.bid_rho:.4f},"
-                    f"{vlm_all[i]:.8f},{vlm_top[i]:.8f},{vlm_wrist[i]:.8f}\n"
+                    f"{l2_mean[i]:.8f},{bid_lb[i]:.8f},{vlm_top[i]:.8f},"
+                    f"{causal_z[i]:.8f},{cusum[i]:.8f},{ema_dev[i]:.8f},"
+                    f"{memory_cos_dist[i]:.8f},{memory_l2[i]:.8f},"
+                    f"{a7_cos_trans[i]:.8f},{a14_trans[i]:.8f},{a15_rot[i]:.8f},{a16_grip[i]:.8f}\n"
                 )
 
         out = EpisodeL2PlotPath(
@@ -1074,18 +1067,26 @@ class ActionChunkVisualizer:
 
 
 __all__ = [
+    "EPISODE_CSV_COLUMNS",
+    "METRIC_COLUMNS",
+    "ID_COLUMNS",
+    "BID_RHO",
+    "LIVE_ONLY_COLUMNS",
+    "MEMORY_COLUMNS",
+    "CUMULATIVE_COLUMNS",
+    "CUMULATIVE_BASE_SIGNAL",
     "ActionChunkVisualizer",
     "ActionChunkStepVisualizer",
     "StepTrajectoryPaths",
     "EpisodeFullTrajectoryPaths",
     "ChunkOverlapMetrics",
     "VlmPatchSurpriseMetrics",
-    "ActionSampleUncertaintyMetrics",
+    "MemoryTokenMetrics",
     "integrate_delta_ee_trajectory",
     "render_episode_full_trajectory",
     "compute_chunk_overlap_metrics",
     "compute_vlm_patch_surprise",
-    "compute_action_sample_metrics",
+    "compute_memory_token_metrics",
     "format_chunk_overlap_log",
     "build_step_frame_strip",
     "build_square_thumbs",

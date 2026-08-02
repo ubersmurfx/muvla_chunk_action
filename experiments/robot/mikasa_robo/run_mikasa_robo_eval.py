@@ -92,13 +92,12 @@ with contextlib.redirect_stdout(_startup_stdout):
         get_memory_module,
         get_processor,
         get_proprio_projector,
-        sample_action_chunks_from_hidden,
     )
     from experiments.robot.mikasa_robo.action_chunk_visualizer import (
         ActionChunkVisualizer,
         ChunkSurpriseTracker,
-        compute_action_sample_metrics,
         compute_chunk_overlap_metrics,
+        compute_memory_token_metrics,
         compute_vlm_patch_surprise,
         format_chunk_overlap_log,
     )
@@ -218,15 +217,8 @@ class GenerateConfig:
 
     # Log receding-horizon chunk overlap metric every step (see action_chunk_visualizer).
     log_chunk_surprise: bool = True
-    # BID backward-coherence decay rho (Liu et al.); nearer horizon steps weigh more.
-    bid_rho: float = 0.5
     # Auto-label "important" as ±window steps around phase transitions.
     phase_importance_window: int = 1
-    # Action-sample unc disabled (legacy CLI flags kept; N>=2 would re-enable).
-    num_action_samples: int = 0
-    action_sample_noise_std: float = 0.05
-    # Optional comma-separated length-7 weights for action dims (default equal).
-    action_sample_dim_weights: Optional[str] = None
 
     # Export a step-level dataset for later surprise/event analysis.
     # Writes steps.csv + steps.jsonl + episodes.csv + metadata.json.
@@ -312,13 +304,6 @@ def validate_config(cfg: GenerateConfig) -> None:
         cfg.memory_update = cfg.memory_update or "tbptt"
         cfg.ema_alpha = cfg.ema_alpha if cfg.ema_alpha is not None else 0.1
         cfg.attention_mask_mode = cfg.attention_mask_mode or "custom"
-
-    assert cfg.num_action_samples >= 0, (
-        f"num_action_samples must be >= 0, got {cfg.num_action_samples}"
-    )
-    assert cfg.action_sample_noise_std >= 0.0, (
-        f"action_sample_noise_std must be >= 0, got {cfg.action_sample_noise_std}"
-    )
 
     # ── Resolve receding_horizon ──────────────────────────────────────────
     # Memory-enabled checkpoints REQUIRE receding-horizon execution. During
@@ -533,17 +518,6 @@ def _actions_list_to_chunk(actions) -> np.ndarray:
     return np.stack([np.asarray(a, dtype=np.float64) for a in actions], axis=0)
 
 
-def _parse_action_dim_weights(raw: Optional[str]) -> Optional[np.ndarray]:
-    if raw is None or str(raw).strip() == "":
-        return None
-    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
-    if len(parts) != 7:
-        raise ValueError(
-            f"action_sample_dim_weights must have 7 comma-separated floats, got {len(parts)}: {raw!r}"
-        )
-    return np.asarray([float(p) for p in parts], dtype=np.float64)
-
-
 def _log_chunk_surprise_step(
     prev_chunk: Optional[np.ndarray],
     chunk_arr: np.ndarray,
@@ -551,11 +525,11 @@ def _log_chunk_surprise_step(
     log_file,
     enabled: bool,
     tracker: Optional[ChunkSurpriseTracker] = None,
-    bid_rho: float = 0.5,
     prev_proj: Optional[np.ndarray] = None,
     curr_proj: Optional[np.ndarray] = None,
+    prev_memory=None,
+    curr_memory=None,
     num_images_in_input: int = 2,
-    sample_unc=None,
     phase: Optional[str] = None,
 ):
     if not enabled and tracker is None:
@@ -564,6 +538,15 @@ def _log_chunk_surprise_step(
     if prev_proj is not None and curr_proj is not None:
         vlm = compute_vlm_patch_surprise(
             prev_proj, curr_proj, num_images=num_images_in_input
+        )
+    memory = None
+    if prev_memory is not None and curr_memory is not None:
+        def _memory_numpy(x):
+            if torch.is_tensor(x):
+                return x.detach().float().cpu().numpy()
+            return np.asarray(x, dtype=np.float64)
+        memory = compute_memory_token_metrics(
+            _memory_numpy(prev_memory), _memory_numpy(curr_memory)
         )
     if prev_chunk is None:
         if enabled:
@@ -574,46 +557,20 @@ def _log_chunk_surprise_step(
             )
         if tracker is not None:
             tracker.record(
-                step, metrics=None, vlm=None, sample_unc=sample_unc, phase=phase
+                step, metrics=None, vlm=None, memory=None, phase=phase
             )
-        return None, None
-    metrics = compute_chunk_overlap_metrics(prev_chunk, chunk_arr, rho=bid_rho)
+        return None, None, None
+    metrics = compute_chunk_overlap_metrics(prev_chunk, chunk_arr)
     if enabled:
         log_message(
-            format_chunk_overlap_log(step, metrics, vlm=vlm, sample_unc=sample_unc),
+            format_chunk_overlap_log(step, metrics, vlm=vlm, memory=memory),
             log_file,
         )
     if tracker is not None:
         tracker.record(
-            step, metrics=metrics, vlm=vlm, sample_unc=sample_unc, phase=phase
+            step, metrics=metrics, vlm=vlm, memory=memory, phase=phase
         )
-    return metrics, vlm
-
-
-def _maybe_compute_sample_unc(
-    cfg: GenerateConfig,
-    model,
-    action_head,
-    actions_hidden,
-    dim_weights: Optional[np.ndarray],
-):
-    """Head-only N-sample disagreement; None if disabled / unavailable."""
-    n = int(getattr(cfg, "num_action_samples", 0) or 0)
-    if n < 2 or action_head is None or actions_hidden is None:
-        return None
-    try:
-        sampled = sample_action_chunks_from_hidden(
-            model,
-            action_head,
-            actions_hidden,
-            unnorm_key=cfg.unnorm_key,
-            num_samples=n,
-            noise_std=float(cfg.action_sample_noise_std),
-            include_deterministic=True,
-        )
-        return compute_action_sample_metrics(sampled, dim_weights=dim_weights)
-    except Exception:
-        return None
+    return metrics, vlm, memory
 
 
 def _env_reset_with_seed(env, seed: int):
@@ -740,17 +697,10 @@ def run_episode(
     mem_state_delta_l1_min = float("inf")
     prev_chunk: Optional[np.ndarray] = None
     prev_proj: Optional[np.ndarray] = None
-    sample_dim_weights = _parse_action_dim_weights(
-        getattr(cfg, "action_sample_dim_weights", None)
-    )
-    do_action_samples = (
-        cfg.log_chunk_surprise
-        and int(getattr(cfg, "num_action_samples", 0) or 0) >= 2
-        and action_head is not None
-    )
-    sample_unc = None
+    prev_effective_memory = None
     surprise_metrics = None
     vlm_metrics = None
+    memory_metrics = None
     chunk_arr = None
 
     try:
@@ -770,7 +720,6 @@ def run_episode(
                 # Receding horizon control: re-query model every step, execute only first action
                 mem_input = mem_state  # save M^in_t for EMA blend
                 patches_out: list = []
-                hidden_out: list = []
                 result = get_action(
                     cfg,
                     model,
@@ -783,7 +732,7 @@ def run_episode(
                     use_memory_mask=cfg.use_memory,
                     attention_mask_mode=cfg.attention_mask_mode,
                     projected_patches_out=patches_out if cfg.log_chunk_surprise else None,
-                    actions_hidden_out=hidden_out if do_action_samples else None,
+                    actions_hidden_out=None,
                 )
                 forward_calls += 1
                 if cfg.use_memory and mem_state is not None:
@@ -812,26 +761,22 @@ def run_episode(
                 curr_proj = None
                 if patches_out:
                     curr_proj = patches_out[0].detach().float().cpu().numpy()
-                sample_unc = None
-                if do_action_samples and hidden_out:
-                    sample_unc = _maybe_compute_sample_unc(
-                        cfg, model, action_head, hidden_out[0], sample_dim_weights
-                    )
                 surprise_metrics = None
                 vlm_metrics = None
+                memory_metrics = None
                 try:
-                    surprise_metrics, vlm_metrics = _log_chunk_surprise_step(
+                    surprise_metrics, vlm_metrics, memory_metrics = _log_chunk_surprise_step(
                         prev_chunk,
                         chunk_arr,
                         step,
                         log_file,
                         cfg.log_chunk_surprise,
                         tracker=surprise_tracker,
-                        bid_rho=cfg.bid_rho,
                         prev_proj=prev_proj,
                         curr_proj=curr_proj,
+                        prev_memory=prev_effective_memory,
+                        curr_memory=mem_state,
                         num_images_in_input=cfg.num_images_in_input,
-                        sample_unc=sample_unc,
                         phase=phase,
                     )
                 except Exception as surprise_ex:
@@ -839,6 +784,8 @@ def run_episode(
                 prev_chunk = chunk_arr.copy()
                 if curr_proj is not None:
                     prev_proj = curr_proj
+                if mem_state is not None:
+                    prev_effective_memory = mem_state.detach().clone()
                 if chunk_viz is not None:
                     try:
                         proprio_now = get_mikasa_proprio(obs)
@@ -855,7 +802,6 @@ def run_episode(
                 if len(action_queue) == 0:
                     mem_input = mem_state  # save M^in_t for EMA blend
                     patches_out: list = []
-                    hidden_out: list = []
                     result = get_action(
                         cfg,
                         model,
@@ -868,7 +814,7 @@ def run_episode(
                         use_memory_mask=cfg.use_memory,
                         attention_mask_mode=cfg.attention_mask_mode,
                         projected_patches_out=patches_out if cfg.log_chunk_surprise else None,
-                        actions_hidden_out=hidden_out if do_action_samples else None,
+                        actions_hidden_out=None,
                     )
                     if cfg.use_memory and mem_state is not None:
                         actions, new_mem = result
@@ -882,26 +828,22 @@ def run_episode(
                     curr_proj = None
                     if patches_out:
                         curr_proj = patches_out[0].detach().float().cpu().numpy()
-                    sample_unc = None
-                    if do_action_samples and hidden_out:
-                        sample_unc = _maybe_compute_sample_unc(
-                            cfg, model, action_head, hidden_out[0], sample_dim_weights
-                        )
                     surprise_metrics = None
                     vlm_metrics = None
+                    memory_metrics = None
                     try:
-                        surprise_metrics, vlm_metrics = _log_chunk_surprise_step(
+                        surprise_metrics, vlm_metrics, memory_metrics = _log_chunk_surprise_step(
                             prev_chunk,
                             chunk_arr,
                             step,
                             log_file,
                             cfg.log_chunk_surprise,
                             tracker=surprise_tracker,
-                            bid_rho=cfg.bid_rho,
                             prev_proj=prev_proj,
                             curr_proj=curr_proj,
+                            prev_memory=prev_effective_memory,
+                            curr_memory=mem_state,
                             num_images_in_input=cfg.num_images_in_input,
-                            sample_unc=sample_unc,
                             phase=phase,
                         )
                     except Exception as surprise_ex:
@@ -909,6 +851,8 @@ def run_episode(
                     prev_chunk = chunk_arr.copy()
                     if curr_proj is not None:
                         prev_proj = curr_proj
+                    if mem_state is not None:
+                        prev_effective_memory = mem_state.detach().clone()
                     if chunk_viz is not None:
                         try:
                             proprio_now = get_mikasa_proprio(obs)
@@ -1028,12 +972,6 @@ def run_episode(
             trunc_any = bool(np.asarray(trunc).any())
 
             if dataset_writer is not None:
-                mem_delta_step = None
-                if cfg.use_memory and mem_state is not None and mem_input is not None:
-                    try:
-                        mem_delta_step = float((mem_state.float() - mem_input.float()).abs().mean().item())
-                    except Exception:
-                        mem_delta_step = None
                 dataset_writer.record_step(
                     env_id=cfg.env_id,
                     episode_idx=episode_idx,
@@ -1050,8 +988,7 @@ def run_episode(
                     info=info,
                     chunk_metrics=surprise_metrics,
                     vlm_metrics=vlm_metrics,
-                    sample_unc=sample_unc,
-                    mem_delta_l1=mem_delta_step,
+                    memory_metrics=memory_metrics,
                     action_chunk=chunk_arr,
                     phase=phase,
                     importance_window=int(getattr(cfg, "phase_importance_window", 1)),
@@ -1217,13 +1154,6 @@ def main(cfg: GenerateConfig) -> None:
         log_file,
     )
     log_message(f"Chunk surprise logging: {cfg.log_chunk_surprise}", log_file)
-    log_message(
-        f"Action samples: N={cfg.num_action_samples} "
-        f"noise_std={cfg.action_sample_noise_std} "
-        f"dim_weights={cfg.action_sample_dim_weights}",
-        log_file,
-    )
-
     # ── Console: opening config panel ────────────────────────────────────
     console.print()
     console.print(_build_header_panel(cfg))
@@ -1272,12 +1202,11 @@ def main(cfg: GenerateConfig) -> None:
             surprise_root = os.path.join("./chunk_surprise", DATE_TIME, cfg.env_id)
         surprise_tracker = ChunkSurpriseTracker(
             output_dir=surprise_root,
-            bid_rho=cfg.bid_rho,
             importance_window=int(cfg.phase_importance_window),
         )
         log_message(
-            f"Chunk L2+BID+VLM plots dir: {surprise_root} "
-            f"(bid_rho={cfg.bid_rho}, phase_window={cfg.phase_importance_window})",
+            f"Canonical 12-metric plots dir: {surprise_root} "
+            f"(BID rho=0.5, phase_window={cfg.phase_importance_window})",
             log_file,
         )
         console.print(

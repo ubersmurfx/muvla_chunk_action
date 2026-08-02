@@ -18,6 +18,7 @@ from experiments.robot.mikasa_robo.mikasa_phase import (
     auto_label_importance,
     resolve_mikasa_phase,
 )
+from experiments.robot.mikasa_robo.chunk_metrics_extra import cumulative_features
 
 
 def _to_jsonable(x: Any):
@@ -81,18 +82,17 @@ class EpisodeDatasetWriter:
         "action_yaw",
         "action_gripper",
         "overlap_l2_mean",
-        "overlap_l2_max",
-        "overlap_xyz_mean",
-        "overlap_grip_mean",
-        "exec_l2",
         "bid_lb",
-        "bid_lb_xyz",
-        "bid_lb_grip",
-        "bid_rho",
-        "vlm_l2_all",
         "vlm_l2_top",
-        "vlm_l2_wrist",
-        "mem_delta_l1",
+        "causal_z_exec_l2",
+        "cusum_exec_l2",
+        "ema_dev_exec_l2",
+        "memory_cos_dist",
+        "memory_l2",
+        "a7_cos_trans",
+        "a14_trans",
+        "a15_rot",
+        "a16_grip",
         "info_json",
     ]
 
@@ -137,7 +137,6 @@ class EpisodeDatasetWriter:
             "seed_start": getattr(cfg, "seed", None),
             "receding_horizon": bool(getattr(cfg, "receding_horizon", False)),
             "use_memory": bool(getattr(cfg, "use_memory", False)),
-            "bid_rho": float(getattr(cfg, "bid_rho", 0.5)),
             "num_images_in_input": int(getattr(cfg, "num_images_in_input", 2)),
             "phase_importance_window": self._importance_window,
         }
@@ -157,11 +156,20 @@ class EpisodeDatasetWriter:
             ph = phases[s] if s < len(phases) else row.get("info_phase")
             phase_seq.append(ph)
         changed_arr, important_arr = auto_label_importance(phase_seq, window=window)
+        exec_l2 = np.asarray([
+            np.nan if row.get("_exec_l2") is None else float(row["_exec_l2"])
+            for row in rows
+        ], dtype=np.float64)
+        cumulative = cumulative_features(exec_l2)
         for i, row in enumerate(rows):
             row["phase_changed"] = int(changed_arr[i])
             row["important"] = int(important_arr[i])
-            self._steps_writer.writerow(row)
-            payload = dict(row)
+            row["causal_z_exec_l2"] = float(cumulative["causal_z"][i])
+            row["cusum_exec_l2"] = float(cumulative["cusum"][i])
+            row["ema_dev_exec_l2"] = float(cumulative["ema_dev"][i])
+            out = {k: v for k, v in row.items() if not k.startswith("_")}
+            self._steps_writer.writerow(out)
+            payload = dict(out)
             self._steps_jsonl.write(json.dumps(payload, sort_keys=True) + "\n")
         self._steps_csv.flush()
         self._steps_jsonl.flush()
@@ -184,8 +192,7 @@ class EpisodeDatasetWriter:
         info: Any,
         chunk_metrics: Any = None,
         vlm_metrics: Any = None,
-        sample_unc: Any = None,
-        mem_delta_l1: Optional[float] = None,
+        memory_metrics: Any = None,
         action_chunk: Optional[np.ndarray] = None,
         phase: Optional[str] = None,
         importance_window: Optional[int] = None,
@@ -242,19 +249,19 @@ class EpisodeDatasetWriter:
             "action_yaw": float(action[5]),
             "action_gripper": float(action[6]),
             "overlap_l2_mean": None if chunk_metrics is None else float(chunk_metrics.overlap_l2_mean),
-            "overlap_l2_max": None if chunk_metrics is None else float(chunk_metrics.overlap_l2_max),
-            "overlap_xyz_mean": None if chunk_metrics is None else float(chunk_metrics.overlap_xyz_mean),
-            "overlap_grip_mean": None if chunk_metrics is None else float(chunk_metrics.overlap_grip_mean),
-            "exec_l2": None if chunk_metrics is None else float(chunk_metrics.exec_l2),
             "bid_lb": None if chunk_metrics is None else float(chunk_metrics.bid_lb),
-            "bid_lb_xyz": None if chunk_metrics is None else float(chunk_metrics.bid_lb_xyz),
-            "bid_lb_grip": None if chunk_metrics is None else float(chunk_metrics.bid_lb_grip),
-            "bid_rho": None if chunk_metrics is None else float(chunk_metrics.bid_rho),
-            "vlm_l2_all": None if vlm_metrics is None else float(vlm_metrics.vlm_l2_all),
             "vlm_l2_top": None if vlm_metrics is None else float(vlm_metrics.vlm_l2_top),
-            "vlm_l2_wrist": None if vlm_metrics is None else float(vlm_metrics.vlm_l2_wrist),
-            "mem_delta_l1": None if mem_delta_l1 is None else float(mem_delta_l1),
+            "causal_z_exec_l2": None,
+            "cusum_exec_l2": None,
+            "ema_dev_exec_l2": None,
+            "memory_cos_dist": None if memory_metrics is None else float(memory_metrics.memory_cos_dist),
+            "memory_l2": None if memory_metrics is None else float(memory_metrics.memory_l2),
+            "a7_cos_trans": None if chunk_metrics is None else float(chunk_metrics.a7_cos_trans),
+            "a14_trans": None if chunk_metrics is None else float(chunk_metrics.a14_trans),
+            "a15_rot": None if chunk_metrics is None else float(chunk_metrics.a15_rot),
+            "a16_grip": None if chunk_metrics is None else float(chunk_metrics.a16_grip),
             "info_json": json.dumps(_to_jsonable(info), sort_keys=True),
+            "_exec_l2": None if chunk_metrics is None else float(chunk_metrics.exec_l2),
         }
         if action_chunk is not None:
             row["_action_chunk"] = _to_jsonable(action_chunk)
@@ -274,6 +281,15 @@ class EpisodeDatasetWriter:
     ) -> None:
         # Flush step rows with full-episode importance labels (±window around transitions).
         pending = self._ep_pending_rows.get(int(episode_idx), [])
+        exec_l2 = np.asarray([
+            np.nan if row.get("_exec_l2") is None else float(row["_exec_l2"])
+            for row in pending
+        ], dtype=np.float64)
+        cumulative = cumulative_features(exec_l2)
+        for i, row in enumerate(pending):
+            row["causal_z_exec_l2"] = float(cumulative["causal_z"][i])
+            row["cusum_exec_l2"] = float(cumulative["cusum"][i])
+            row["ema_dev_exec_l2"] = float(cumulative["ema_dev"][i])
         enriched = []
         for row in pending:
             out = {k: v for k, v in row.items() if not k.startswith("_")}

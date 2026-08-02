@@ -132,24 +132,8 @@ def fit_logistic(X: np.ndarray, y: np.ndarray) -> np.ndarray:
     return res.x
 
 
-# Older eval dumps used unc_* names for the head-sample uncertainty metrics.
-_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
-    "sample_std_mean": ("unc_std_mean",),
-    "sample_std_exec": ("unc_std_exec",),
-    "sample_std_xyz_mean": ("unc_std_xyz_mean",),
-    "sample_maxgap_mean": ("unc_maxgap_mean",),
-    "sample_maxgap_exec": ("unc_maxgap_exec",),
-    "sample_maxgap_xyz_mean": ("unc_maxgap_xyz_mean",),
-}
-
-
 def _resolve_metric_col(fields: set[str] | dict.keys, name: str) -> Optional[str]:
-    if name in fields:
-        return name
-    for alt in _METRIC_ALIASES.get(name, ()):
-        if alt in fields:
-            return alt
-    return None
+    return name if name in fields else None
 
 
 def load_episode_csvs(

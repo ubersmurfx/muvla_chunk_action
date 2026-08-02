@@ -17,7 +17,13 @@ from __future__ import annotations
 from typing import Any, Optional, Sequence, Union
 
 import numpy as np
-import torch
+
+try:
+    import torch
+except ImportError:
+    # Only `_as_python_scalar` touches torch, and only for values read out of a live env.
+    # Offline users of the phase helpers (plot overlays, auto-labels) need numpy alone.
+    torch = None
 
 PHASE_CUE = "cue"
 PHASE_EMPTY = "empty"
@@ -35,7 +41,7 @@ PHASE_COLORS = {
 def _as_python_scalar(x: Any, env_index: int = 0) -> Optional[Union[int, float, str, bool]]:
     if x is None:
         return None
-    if torch.is_tensor(x):
+    if torch is not None and torch.is_tensor(x):
         x = x.detach().cpu().numpy()
     if isinstance(x, np.ndarray):
         if x.ndim == 0:

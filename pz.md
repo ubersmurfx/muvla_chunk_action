@@ -19,9 +19,7 @@
 
 Это **сырые proxy**, не калиброванная predictive uncertainty \(p(a\mid o)\).
 
-Классификаторы \(F_{\mathrm{imp}}\) / \(F_{\mathrm{fail}}\) и action-sample
-(`sample_std`) **убраны из активного eval** (код offline-скриптов может
-оставаться в репо, но в запуск не входит).
+Устаревшие экспериментальные семейства удалены из активного eval и его схемы.
 
 ---
 
@@ -34,8 +32,7 @@
 | Метрика | Смысл |
 |---------|--------|
 | `overlap_l2_mean` | средний L2 по overlapping слотам chunk’ов |
-| `overlap_l2_max` / `exec_l2` | max / L2 первого слота |
-| `bid_lb` | BID \(\mathcal{L}_B\), \(\rho=0.5\) по умолчанию |
+| `bid_lb` | BID \(\mathcal{L}_B\), фиксированное \(\rho=0.5\) |
 
 \[
 \mathcal{L}_B = \sum_{\tau=0}^{H-2} \rho^\tau \,\| C_t[\tau] - C_{t-1}[\tau+1] \|_2
@@ -43,11 +40,42 @@
 
 На \(t=0\) temporal-метрики = NaN (нет предыдущего chunk).
 
-### 2.2. VLM patch L2
+### 2.2. Направление и физика плана (между \(C_{t-1}\) и \(C_t\))
+
+Те же перекрывающиеся слоты, но по величинам, которых сырой L2 не видит. Свёртка по
+горизонтам — равномерная (\(\alpha_h=1/7\)), с перенормировкой по неопределённым горизонтам.
+
+| Метрика | Смысл | Единицы |
+|---------|--------|---------|
+| `a7_cos_trans` | косинусное расстояние **направлений** трансляции | \([0,2]\) |
+| `a14_trans` | евклидово расхождение перемещения после препроцессинга контроллера | \(/\sigma_p\), `1` \(\approx\) 6.25 мм |
+| `a15_rot` | геодезическое расстояние на SO(3) между приращениями поворота | \(/\sigma_R\), `1` \(\approx\) 6.31 мрад |
+| `a16_grip` | \(\lvert\Delta\text{gripper}\rvert / s_{\text{grip}}\) | безразмерно |
+
+`a14`/`a15` считаются после препроцессинга ManiSkill `pd_ee_delta_pose`, то есть меряют
+расхождение **на роботе**, а не в выходе головы. Реализация и константы —
+`chunk_metrics_extra.py` + `chunk_metrics_calibration.json`; перенесены из
+исследовательского пакета `chunkmetrics` (семейство A), сверены с ним побитово.
+
+### 2.3. Кумулятивные детекторы по `exec_l2`
+
+Три причинных оператора над рядом метрики за эпизод (только прошлое ⇒ работают онлайн):
+`causal_z_exec_l2`, `cusum_exec_l2` (\(k=0.5\), warm-up \(W=5\)), `ema_dev_exec_l2`
+(\(\alpha=0.3\)). NaN-шаги пропускаются; `causal_z` молчит, пока в прошлом меньше двух
+конечных значений (иначе \(\sigma=0\) и z-оценка вырождается в \(\Delta/\varepsilon\)).
+
+### 2.4. VLM patch L2
 
 | Метрика | Смысл |
 |---------|--------|
-| `vlm_l2_all` / `vlm_l2_top` / `vlm_l2_wrist` | L2 mean-pooled projected vision patches между \(t-1\) и \(t\) |
+| `vlm_l2_top` | L2 mean-pooled projected top-view patches между \(t-1\) и \(t\), после projector и до proprio/MEM |
+
+### 2.5. Memory tokens
+
+| Метрика | Смысл |
+|---------|--------|
+| `memory_cos_dist` | среднее token-wise cosine distance соседних effective memory states |
+| `memory_l2` | среднее token-wise L2 соседних effective memory states |
 
 ### 2.3. Фазы MIKASA (авторазметка)
 
@@ -69,7 +97,7 @@ strip кадров тоже query-time, чтобы смена фазы совп�
 | `important` | 1 в окне ±`--phase_importance_window` вокруг перехода (default 1) |
 
 На графиках `epXXX_l2.png`: цветные полосы фаз + пунктир на переходах.
-Панелей \(u\) / sample_std нет.
+Панелей устаревших экспериментальных метрик нет.
 
 ---
 
@@ -78,7 +106,9 @@ strip кадров тоже query-time, чтобы смена фазы совп�
 | Файл | Роль |
 |------|------|
 | `mikasa_phase.py` | resolve phase, auto-label `important`, overlay на графиках |
-| `action_chunk_visualizer.py` | метрики L2/BID/VLM, CSV/PNG, фазы |
+| `action_chunk_visualizer.py` | 12 метрик L2/BID/VLM/memory/action, CSV/PNG, фазы |
+| `chunk_metrics_extra.py` | a7/a14/a15/a16 + кумулятивные операторы (чистый numpy) |
+| `scripts/chunk_metrics_cli.py` | значения метрики по имени: live / прогон / трасса |
 | `surprise_run_summary.py` | run-level summary CSV + `summary.png` |
 | `run_mikasa_robo_eval.py` | wiring: surprise logging + phase labels |
 | `episode_dataset_exporter.py` | optional export steps/episodes |
@@ -95,7 +125,7 @@ strip кадров тоже query-time, чтобы смена фазы совп�
 ```text
 chunk_surprise/<DATE_TIME>/<env_id>/
   episode_XXX/
-    epXXX_l2.csv      # phase + important + L2/BID/VLM
+    epXXX_l2.csv      # phase + important + ровно 12 канонических метрик
     epXXX_l2.png      # графики + фазы
   summary_episodes.csv / summary_overall.csv / summary.png
 
@@ -117,8 +147,8 @@ CUDA_VISIBLE_DEVICES=<свободная> uv run python experiments/robot/mikasa
   --log_chunk_surprise true
 ```
 
-Дефолты: `log_chunk_surprise=true`, `bid_rho=0.5`, `phase_importance_window=1`,
-`num_action_samples=0` (sample path выключен).
+Дефолты: `log_chunk_surprise=true`, BID `rho=0.5` фиксирован,
+`phase_importance_window=1`.
 
 ---
 
@@ -138,9 +168,7 @@ N = 5 ep, 88 steps, 25 important (~28%).
 **Вывод:** L2 и BID лучше всего совпадают с переходами фаз; VLM слабее.
 Это корреляция proxy ↔ curriculum phase, не доказательство uncertainty.
 
-Исторически пробовали logistic \(F_{\mathrm{imp}}\) / \(F_{\mathrm{fail}}\) и
-`sample_std` — сняты с пайплайна (мало fail’ов для fail-таргета; sample_std
-слабее L2/BID; классификатор не нужен для текущего metrics-only режима).
+Устаревшие экспериментальные семейства сняты с пайплайна.
 
 ---
 
@@ -157,7 +185,7 @@ N = 5 ep, 88 steps, 25 important (~28%).
 
 ## 7. Краткие итоги
 
-- Активный пайплайн: **overlap L2, BID (\(\rho=0.5\)), VLM L2** + фазы MIKASA
+- Активный пайплайн: ровно 12 метрик — **overlap L2, BID (\(\rho=0.5\)), VLM top,
+  causal_z/CUSUM/EMA по `exec_l2`, memory cosine/L2, a7/a14/a15/a16** — плюс фазы MIKASA
   (`phase` / `important` в CSV).  
-- Калибраторы \(u\) и action-sample uncertainty **не используются**.  
 - На маленьком Color5-прогоне L2/BID AUROC ≈ **0.84–0.85** vs phase-important.

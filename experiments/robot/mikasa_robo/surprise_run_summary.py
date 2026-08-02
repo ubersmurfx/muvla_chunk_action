@@ -15,15 +15,12 @@ from typing import Optional, Sequence, Union
 
 import numpy as np
 
+from experiments.robot.mikasa_robo.action_chunk_visualizer import (
+    EPISODE_CSV_COLUMNS,
+    METRIC_COLUMNS,
+)
 
-METRIC_COLS = [
-    "overlap_l2_mean",
-    "bid_lb",
-    "exec_l2",
-    "vlm_l2_all",
-    "vlm_l2_top",
-    "vlm_l2_wrist",
-]
+METRIC_COLS = list(METRIC_COLUMNS)
 
 
 @dataclass
@@ -41,7 +38,13 @@ def _finite_mean(vals: Sequence[float]) -> float:
 
 def _load_episode_csv(path: Path) -> list[dict]:
     with path.open() as f:
-        return list(csv.DictReader(f))
+        reader = csv.DictReader(f)
+        if reader.fieldnames != EPISODE_CSV_COLUMNS:
+            raise ValueError(
+                f"{path} has incompatible metric schema; expected exactly "
+                f"{EPISODE_CSV_COLUMNS}, got {reader.fieldnames}"
+            )
+        return list(reader)
 
 
 def _episode_means(rows: list[dict]) -> dict[str, float]:
@@ -50,11 +53,7 @@ def _episode_means(rows: list[dict]) -> dict[str, float]:
         for c in METRIC_COLS:
             out[c] = float("nan")
         return out
-    keys = rows[0].keys()
     for c in METRIC_COLS:
-        if c not in keys:
-            out[c] = float("nan")
-            continue
         vals = []
         for r in rows:
             try:
@@ -157,10 +156,9 @@ def _plot_summary(
     def series(key: str) -> np.ndarray:
         return np.array([float(r.get(key, float("nan"))) for r in rows], dtype=np.float64)
 
-    mem_ov = series("overlap_l2_mean")
-    mem_bid = series("bid_lb")
-    exec_l2 = series("exec_l2")
-    vlm = series("vlm_l2_all")
+    metric_series = {name: series(name) for name in METRIC_COLS}
+    overlap = metric_series["overlap_l2_mean"]
+    bid = metric_series["bid_lb"]
 
     n = len(rows)
     n_succ = int((succ == 1).sum()) if has_outcome else 0
@@ -189,8 +187,8 @@ def _plot_summary(
             colors.append("#d62728")
         else:
             colors.append("#7f7f7f")
-    ax0.bar(eps - 0.18, mem_ov, width=0.36, color=colors, alpha=0.85, label="overlap L2")
-    ax0.plot(eps, mem_bid, "-o", color="#1f77b4", markersize=4, linewidth=1.5, label="BID")
+    ax0.bar(eps - 0.18, overlap, width=0.36, color=colors, alpha=0.85, label="overlap L2")
+    ax0.plot(eps, bid, "-o", color="#1f77b4", markersize=4, linewidth=1.5, label="BID")
     ax0.set_xlabel("episode")
     ax0.set_ylabel("surprise")
     ax0.set_title("Per-episode overlap L2 / BID")
@@ -205,25 +203,16 @@ def _plot_summary(
     else:
         ax0.legend(fontsize=8, loc="upper right")
 
-    labels = ["overlap L2", "BID L_B", "exec L2", "VLM all"]
-    vals = [
-        _finite_mean(mem_ov),
-        _finite_mean(mem_bid),
-        _finite_mean(exec_l2),
-        _finite_mean(vlm),
-    ]
+    labels = METRIC_COLS
+    vals = [_finite_mean(metric_series[name]) for name in labels]
     ax1.bar(np.arange(len(labels)), vals, color="#1f77b4", alpha=0.85)
     ax1.set_xticks(np.arange(len(labels)))
-    ax1.set_xticklabels(labels, rotation=15, ha="right")
+    ax1.set_xticklabels(labels, rotation=50, ha="right", fontsize=7)
     ax1.set_ylabel("mean over episodes")
     ax1.set_title("Aggregate metric means")
     ax1.grid(True, alpha=0.3, axis="y")
 
-    metrics_box = [
-        ("overlap", mem_ov),
-        ("BID", mem_bid),
-        ("vlm", vlm),
-    ]
+    metrics_box = [(name, metric_series[name]) for name in METRIC_COLS]
     if has_outcome and n_succ > 0 and n_fail > 0:
         data_s = []
         data_f = []
@@ -253,7 +242,7 @@ def _plot_summary(
             box.set_facecolor("#d62728")
             box.set_alpha(0.55)
         ax2.set_xticks(np.arange(len(names)) * 2.0)
-        ax2.set_xticklabels(names)
+        ax2.set_xticklabels(names, rotation=50, ha="right", fontsize=7)
         ax2.set_title("Success vs failure (episode means)")
         ax2.set_ylabel("value")
         ax2.legend(
@@ -279,10 +268,8 @@ def _plot_summary(
             [name, f"{v.mean():.3f}", f"{np.median(v):.3f}", f"{np.quantile(v, 0.9):.3f}"]
         )
 
-    add_row("overlap L2", mem_ov)
-    add_row("BID", mem_bid)
-    add_row("exec L2", exec_l2)
-    add_row("vlm_all", vlm)
+    for name in METRIC_COLS:
+        add_row(name, metric_series[name])
     if has_outcome and np.isfinite(sr):
         table_rows.insert(1, ["success_rate", f"{sr:.3f}", f"{n_succ}/{n_succ + n_fail}", ""])
 

@@ -1,0 +1,18 @@
+{
+  "provenance": "Estimated once on the nominal set - the successful episodes of the five environments the mu-VLA mikasa-5-m64-k2 checkpoint was trained on (ShellGamePush, TakeItBack, RememberColor5, RememberShapeAndColor3x3, InterceptMedium): 41 episodes, 830 overlapping chunk pairs, 5810 residuals. sigma_p / sigma_R are the median nominal integrated-path translation / rotation distance; s_grip is 1.4826*MAD of the nominal gripper command; deadzone_trans is the near-zero threshold for the translation command. Re-estimate these if the checkpoint or the action space changes.",
+  "sigma_p": 0.0062492577276836,
+  "sigma_p_units": "metres; a14_trans == 1 corresponds to ~6.25 mm",
+  "sigma_R": 0.0063089589820571786,
+  "sigma_R_units": "radians; a15_rot == 1 corresponds to ~6.31 mrad",
+  "s_grip": 0.635562164980173,
+  "deadzone_trans": 0.06957901898640953,
+  "alpha": [
+    0.14285714285714285,
+    0.14285714285714285,
+    0.14285714285714285,
+    0.14285714285714285,
+    0.14285714285714285,
+    0.14285714285714285,
+    0.14285714285714285
+  ]
+}
