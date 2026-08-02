@@ -1,1 +1,1 @@
-"""Frame-importance classifiers: importance_mlp, xgboost, catboost."""
+"""Frame-importance classifiers: neural sequence/pointwise and boosted trees."""

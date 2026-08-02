@@ -1,23 +1,32 @@
-# Classifiers (XGBoost / CatBoost)
+# Frame-importance classifiers
 
-Отдельный пакет для бинарной классификации важных кадров по **12 chunk-метрикам**.
+Models for classifying important frames from the canonical **12 chunk metrics**.
 
-```
+```text
 classifiers/
-  common/       # FEATURE_NAMES, labels, splits 70/10/20, metrics
-  xgboost/      # model / train / predict
-  catboost/     # model / train / predict
+  common/             # FEATURE_NAMES, labels, deterministic 70/10/20 splits, metrics
+  importance_mlp/     # pointwise neural baseline
+  importance_lstm/    # causal offline + stateful online sequence model
+  xgboost/            # boosted-tree baseline
+  catboost/           # boosted-tree baseline
 ```
 
-## Контракт
+## Contract
 
-- вход: `(T, 12)` float
-- выход: `(T,)` uint8 ∈ `{0, 1}`
-- GT: `meta.json` → `transition_ticks` → кадры `k-1` и `k`
-- split: 70 train / 10 val / 20 test **эпизодов** на задачу  
-  (`RememberColor5`, `TakeItBack`, `ShellGamePush`)
+- input: `(T, 12)` float in canonical feature order;
+- neural probability output: `(T,)` float32 in `[0, 1]`;
+- GT: `meta.json` → `transition_ticks` → frames `k-1` and `k`;
+- split: 70 train / 10 validation / 20 test **episodes per task** for
+  `RememberColor5`, `TakeItBack`, and `ShellGamePush`.
 
-## Полный пайплайн (из папки georgiy)
+Raw traces contain eleven directly recoverable metrics. XGBoost/CatBoost accept
+the unavailable `vlm_l2_top` as NaN. The neural extractors replay saved camera
+frames through the checkpoint so MLP/LSTM training uses all twelve real metrics.
+
+See [`importance_lstm/README.md`](importance_lstm/README.md) for sequence training,
+architecture selection, TensorBoard, and online inference.
+
+## XGBoost / CatBoost pipeline
 
 ```bash
 cd ~/projects/uncertainty_vla/muVLA
@@ -36,9 +45,8 @@ uv run python -m classifiers.catboost.train \
   --out outputs/catboost/mikasa3
 ```
 
-`vlm_l2_top` offline = NaN; остальные 11 метрик из traces. Артефакты: `model.json` + `metrics.json`.
-
-## Predict
+Tree artifacts are `model.json` and `metrics.json`. Offline tree extraction leaves
+`vlm_l2_top` as NaN; the other eleven metrics come directly from traces.
 
 ```bash
 uv run python -m classifiers.xgboost.predict \
