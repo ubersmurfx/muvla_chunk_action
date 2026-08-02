@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from classifiers.common.dataset import FEATURE_NAMES, ImportanceDatasetBundle
+from classifiers.common.dataset import ImportanceDatasetBundle
 
 
 @dataclass(frozen=True)
@@ -79,7 +79,8 @@ def collate_episode_sequences(items: list[EpisodeSequence]) -> dict[str, Any]:
         raise ValueError("cannot collate an empty batch")
     lengths = torch.tensor([item.length for item in items], dtype=torch.long)
     max_length = int(lengths.max())
-    features = torch.zeros((len(items), max_length, len(FEATURE_NAMES)), dtype=torch.float32)
+    width = int(items[0].features.shape[1])
+    features = torch.zeros((len(items), max_length, width), dtype=torch.float32)
     labels = torch.zeros((len(items), max_length), dtype=torch.float32)
     mask = torch.zeros((len(items), max_length), dtype=torch.bool)
     for row, item in enumerate(items):

@@ -145,7 +145,7 @@ def _logistic_baseline(bundle: ImportanceDatasetBundle) -> dict[str, Any]:
         from experiments.robot.mikasa_robo.uncertainty_calibrator import ImportanceCalibrator
 
         train, validation, test = (bundle.mask(name) for name in ("train", "validation", "test"))
-        calibrator = ImportanceCalibrator(metrics=FEATURE_NAMES)
+        calibrator = ImportanceCalibrator(metrics=tuple(bundle.feature_names))
         calibrator.fit(bundle.features[train], bundle.labels[train])
         val_probability = calibrator.predict(bundle.features[validation])
         threshold, validation_metrics = best_f1_threshold(bundle.labels[validation], val_probability)
@@ -171,8 +171,9 @@ def train(
     seed: int = 20260802,
     device: Optional[str] = None,
     hidden_dims: Sequence[int] = DEFAULT_HIDDEN_DIMS,
+    tensorboard: bool = True,
 ) -> dict[str, Any]:
-    from torch.utils.tensorboard import SummaryWriter
+    from classifiers.common.writers import make_summary_writer
 
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -185,7 +186,8 @@ def train(
     resolved_device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
     masks = {name: bundle.mask(name) for name in ("train", "validation", "test")}
-    normalizer = FeatureNormalizer.fit(bundle.features[masks["train"]])
+    feature_names = tuple(bundle.feature_names)
+    normalizer = FeatureNormalizer.fit(bundle.features[masks["train"]], feature_names)
     normalized = normalizer.transform(bundle.features)
     train_labels = bundle.labels[masks["train"]]
     positives = int(train_labels.sum())
@@ -200,16 +202,16 @@ def train(
         shuffle=True, generator=generator,
     )
     hidden_dims = tuple(int(value) for value in hidden_dims)
-    model = ImportanceMLP(hidden_dims=hidden_dims).to(resolved_device)
+    model = ImportanceMLP(input_dim=len(feature_names), hidden_dims=hidden_dims).to(resolved_device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
     criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight, device=resolved_device))
-    writer = SummaryWriter(str(output / "tensorboard"))
+    writer = make_summary_writer(output / "tensorboard", enabled=tensorboard)
     config = {
         "dataset": str(Path(dataset_path).resolve()), "epochs": int(epochs),
         "batch_size": int(batch_size), "learning_rate": float(learning_rate),
         "weight_decay": float(weight_decay), "patience": int(patience), "seed": int(seed),
         "device": str(resolved_device), "pos_weight": float(pos_weight),
-        "feature_names": list(FEATURE_NAMES),
+        "feature_names": list(feature_names),
         "hidden_dims": list(hidden_dims),
     }
     (output / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")

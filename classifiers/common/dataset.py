@@ -34,6 +34,32 @@ SPLIT_SEED = 20260802
 SPLIT_COUNTS = {"train": 70, "validation": 10, "test": 20}
 DATASET_VERSION = 1
 
+DELTA_PREFIX = "d_"
+DELTA_FEATURE_NAMES = tuple(f"{DELTA_PREFIX}{name}" for name in FEATURE_NAMES)
+
+
+def check_feature_names(names: Sequence[str]) -> tuple[str, ...]:
+    """Accept any non-empty ordered subset of the canonical or delta metric names.
+
+    A dataset view keeps the canonical order, never mixes levels with deltas and
+    never repeats a column; anything else is a bug in the view builder.
+    """
+    resolved = tuple(str(name) for name in names)
+    if not resolved:
+        raise ValueError("feature_names must not be empty")
+    if len(set(resolved)) != len(resolved):
+        raise ValueError(f"duplicate feature names: {resolved}")
+    for reference in (FEATURE_NAMES, DELTA_FEATURE_NAMES):
+        if set(resolved) <= set(reference):
+            order = [reference.index(name) for name in resolved]
+            if order != sorted(order):
+                raise ValueError(f"feature names are out of canonical order: {resolved}")
+            return resolved
+    raise ValueError(
+        f"unknown feature names {resolved}; expected an ordered subset of "
+        f"{FEATURE_NAMES} or of {DELTA_FEATURE_NAMES}"
+    )
+
 
 def labels_from_transition_ticks(length: int, ticks: Iterable[int]) -> np.ndarray:
     """Mark frames ``k-1`` and ``k`` for every transition tick ``k``."""
@@ -92,9 +118,10 @@ class ImportanceDatasetBundle:
 
     def validate(self) -> None:
         n = len(self.labels)
-        if self.features.shape != (n, len(FEATURE_NAMES)):
+        names = check_feature_names(self.feature_names)
+        if self.features.shape != (n, len(names)):
             raise ValueError(
-                f"features must have shape ({n}, {len(FEATURE_NAMES)}), got {self.features.shape}"
+                f"features must have shape ({n}, {len(names)}), got {self.features.shape}"
             )
         for name, arr in (
             ("tasks", self.tasks),
@@ -105,8 +132,6 @@ class ImportanceDatasetBundle:
         ):
             if len(arr) != n:
                 raise ValueError(f"{name} length {len(arr)} != {n}")
-        if tuple(self.feature_names) != FEATURE_NAMES:
-            raise ValueError("dataset feature order does not match canonical 12 metrics")
         if not np.isin(self.labels, [0, 1]).all():
             raise ValueError("labels must be binary")
         if not np.isin(self.splits, ["train", "validation", "test"]).all():

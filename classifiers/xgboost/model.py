@@ -12,7 +12,7 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 
-from classifiers.common.dataset import FEATURE_NAMES
+from classifiers.common.dataset import FEATURE_NAMES, check_feature_names
 
 CHECKPOINT_VERSION = 1
 
@@ -180,9 +180,7 @@ class XGBImportanceClassifier:
             raise ValueError(f"expected backend xgboost, got {data.get('backend')}")
         raw = base64.b64decode(data["model_b64"].encode("ascii"))
         blob = pickle.loads(raw)
-        names = tuple(data["feature_names"])
-        if names != FEATURE_NAMES:
-            raise ValueError("checkpoint feature_names do not match canonical 12 metrics")
+        names = check_feature_names(data["feature_names"])
         return cls(
             feature_names=names,
             params=dict(data.get("params") or {}),

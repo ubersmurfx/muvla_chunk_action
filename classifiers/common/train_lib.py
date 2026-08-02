@@ -37,7 +37,7 @@ def run_training(
     X_va, y_va = bundle.split_xy("validation")
     X_te, y_te = bundle.split_xy("test")
 
-    model = fit_fn(X_tr, y_tr, X_va, y_va)
+    model = fit_fn(X_tr, y_tr, X_va, y_va, feature_names=tuple(bundle.feature_names))
     val_proba = model.predict_proba(X_va)
     threshold, val_metrics = best_f1_threshold(y_va, val_proba)
     model.threshold = float(threshold)

@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from classifiers.common.dataset import FEATURE_NAMES
+from classifiers.common.dataset import FEATURE_NAMES, check_feature_names
 
 CHECKPOINT_VERSION = 1
 DEFAULT_HIDDEN_SIZE = 32
@@ -40,8 +40,8 @@ class ImportanceLSTM(nn.Module):
         recurrent_dropout: float = 0.1,
     ):
         super().__init__()
-        if int(input_dim) != len(FEATURE_NAMES):
-            raise ValueError(f"input_dim must be {len(FEATURE_NAMES)}, got {input_dim}")
+        if int(input_dim) < 1:
+            raise ValueError(f"input_dim must be positive, got {input_dim}")
         if int(hidden_size) < 1 or int(num_layers) < 1:
             raise ValueError("hidden_size and num_layers must be positive")
         if not 0.0 <= float(head_dropout) < 1.0:
@@ -94,9 +94,8 @@ class FeatureNormalizer:
         features: np.ndarray,
         feature_names: Sequence[str] = FEATURE_NAMES,
     ) -> "FeatureNormalizer":
-        x = _as_feature_matrix(features)
-        names = tuple(feature_names)
-        _check_feature_names(names)
+        names = check_feature_names(feature_names)
+        x = _as_feature_matrix(features, len(names))
         finite_count = np.isfinite(x).sum(axis=0)
         if np.any(finite_count == 0):
             missing = [names[i] for i in np.flatnonzero(finite_count == 0)]
@@ -114,7 +113,7 @@ class FeatureNormalizer:
     def transform(self, features: np.ndarray) -> np.ndarray:
         original = np.asarray(features, dtype=np.float32)
         one = original.ndim == 1
-        x = _as_feature_matrix(original)
+        x = _as_feature_matrix(original, len(self.feature_names))
         z = (x - self.mean) / self.std
         z = np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
         return z[0] if one else z
@@ -129,11 +128,10 @@ class FeatureNormalizer:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "FeatureNormalizer":
-        names = tuple(value["feature_names"])
-        _check_feature_names(names)
+        names = check_feature_names(value["feature_names"])
         mean = np.asarray(value["mean"], dtype=np.float32)
         std = np.asarray(value["std"], dtype=np.float32)
-        if mean.shape != (len(FEATURE_NAMES),) or std.shape != (len(FEATURE_NAMES),):
+        if mean.shape != (len(names),) or std.shape != (len(names),):
             raise ValueError("invalid checkpoint normalizer shape")
         if not np.isfinite(mean).all() or not np.isfinite(std).all() or np.any(std <= 0):
             raise ValueError("invalid checkpoint normalizer values")
@@ -164,8 +162,9 @@ class ImportanceLSTMPredictor:
 
     def predict_episode(self, features: np.ndarray, *, reset: bool = True) -> np.ndarray:
         x = np.asarray(features, dtype=np.float32)
-        if x.ndim != 2 or x.shape[1] != len(FEATURE_NAMES):
-            raise ValueError(f"expected episode shape (T, {len(FEATURE_NAMES)}), got {x.shape}")
+        width = self.model.config.input_dim
+        if x.ndim != 2 or x.shape[1] != width:
+            raise ValueError(f"expected episode shape (T, {width}), got {x.shape}")
         if reset:
             self.reset()
         normalized = self.normalizer.transform(x)
@@ -178,8 +177,9 @@ class ImportanceLSTMPredictor:
 
     def predict_step(self, features: np.ndarray) -> float:
         x = np.asarray(features, dtype=np.float32)
-        if x.shape != (len(FEATURE_NAMES),):
-            raise ValueError(f"expected step shape ({len(FEATURE_NAMES)},), got {x.shape}")
+        width = self.model.config.input_dim
+        if x.shape != (width,):
+            raise ValueError(f"expected step shape ({width},), got {x.shape}")
         normalized = self.normalizer.transform(x)
         tensor = torch.from_numpy(normalized).reshape(1, 1, -1).to(self.device)
         with torch.inference_mode():
@@ -193,7 +193,7 @@ class ImportanceLSTMPredictor:
         payload = torch.load(Path(checkpoint), map_location="cpu")
         if int(payload.get("version", -1)) != CHECKPOINT_VERSION:
             raise ValueError(f"unsupported checkpoint version: {payload.get('version')}")
-        _check_feature_names(tuple(payload["feature_names"]))
+        check_feature_names(payload["feature_names"])
         config = payload["model_config"]
         model = ImportanceLSTM(**config)
         model.load_state_dict(payload["model_state"])
@@ -216,7 +216,7 @@ def make_checkpoint(
 ) -> dict[str, Any]:
     return {
         "version": CHECKPOINT_VERSION,
-        "feature_names": list(FEATURE_NAMES),
+        "feature_names": list(normalizer.feature_names),
         "model_config": asdict(model.config),
         "model_state": model.state_dict(),
         "normalizer": normalizer.to_dict(),
@@ -231,15 +231,10 @@ def _detach_state(state: LSTMState) -> LSTMState:
     return state[0].detach(), state[1].detach()
 
 
-def _check_feature_names(names: tuple[str, ...]) -> None:
-    if names != FEATURE_NAMES:
-        raise ValueError(f"feature order mismatch: expected {FEATURE_NAMES}, got {names}")
-
-
-def _as_feature_matrix(features: np.ndarray) -> np.ndarray:
+def _as_feature_matrix(features: np.ndarray, width: int) -> np.ndarray:
     x = np.asarray(features, dtype=np.float32)
     if x.ndim == 1:
         x = x[None, :]
-    if x.ndim != 2 or x.shape[1] != len(FEATURE_NAMES):
-        raise ValueError(f"expected shape (N, {len(FEATURE_NAMES)}), got {x.shape}")
+    if x.ndim != 2 or x.shape[1] != width:
+        raise ValueError(f"expected shape (N, {width}), got {x.shape}")
     return x

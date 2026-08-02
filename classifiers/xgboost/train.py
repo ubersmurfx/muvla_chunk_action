@@ -22,8 +22,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--out", type=str, required=True, help="output directory for model.json + metrics.json")
     args = p.parse_args(argv)
 
-    def fit_fn(X_tr, y_tr, X_va, y_va):
-        clf = XGBImportanceClassifier(params=default_params())
+    def fit_fn(X_tr, y_tr, X_va, y_va, *, feature_names):
+        clf = XGBImportanceClassifier(feature_names=feature_names, params=default_params())
         return clf.fit(X_tr, y_tr, X_va, y_va)
 
     run_training(dataset=args.dataset, out=args.out, fit_fn=fit_fn, backend_name="xgboost")

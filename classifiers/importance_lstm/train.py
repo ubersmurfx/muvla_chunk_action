@@ -14,7 +14,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from classifiers.common.dataset import FEATURE_NAMES, ImportanceDatasetBundle
+from classifiers.common.dataset import ImportanceDatasetBundle
 from classifiers.common.metrics import best_f1_threshold, binary_metrics, event_recall_at_one
 
 from .dataset import EpisodeSequenceDataset, collate_episode_sequences
@@ -143,8 +143,10 @@ def train(
     recurrent_dropout: float = 0.1,
     gradient_clip: float = 1.0,
     evaluate_test: bool = True,
+    tensorboard: bool = True,
+    verbose_batches: bool = True,
 ) -> dict[str, Any]:
-    from torch.utils.tensorboard import SummaryWriter
+    from classifiers.common.writers import make_summary_writer
 
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -153,7 +155,8 @@ def train(
     resolved_device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
     train_mask = bundle.mask("train")
-    normalizer = FeatureNormalizer.fit(bundle.features[train_mask], bundle.feature_names)
+    feature_names = tuple(bundle.feature_names)
+    normalizer = FeatureNormalizer.fit(bundle.features[train_mask], feature_names)
     normalized = normalizer.transform(bundle.features)
     train_labels = bundle.labels[train_mask]
     positives = int(train_labels.sum())
@@ -164,6 +167,7 @@ def train(
     loaders = _make_loaders(bundle, normalized, batch_size=batch_size, seed=seed)
 
     model = ImportanceLSTM(
+        input_dim=len(feature_names),
         hidden_size=hidden_size,
         num_layers=num_layers,
         head_dropout=head_dropout,
@@ -176,7 +180,7 @@ def train(
     criterion = nn.BCEWithLogitsLoss(
         pos_weight=torch.tensor(pos_weight, device=resolved_device), reduction="none"
     )
-    writer = SummaryWriter(str(output / "tensorboard"))
+    writer = make_summary_writer(output / "tensorboard", enabled=tensorboard)
     config = {
         "dataset": str(Path(dataset_path).resolve()),
         "epochs": int(epochs),
@@ -188,7 +192,7 @@ def train(
         "device": str(resolved_device),
         "pos_weight": pos_weight,
         "gradient_clip": float(gradient_clip),
-        "feature_names": list(FEATURE_NAMES),
+        "feature_names": list(feature_names),
         "hidden_size": int(hidden_size),
         "num_layers": int(num_layers),
         "head_dropout": float(head_dropout),
@@ -239,11 +243,12 @@ def train(
                 global_step += 1
                 writer.add_scalar("loss/train_batch", float(loss), global_step)
                 writer.add_scalar("train/gradient_norm", gradient_norm, global_step)
-                print(
-                    f"epoch={epoch:03d} batch={batch_index:02d}/{num_batches:02d} "
-                    f"loss={float(loss):.6f}",
-                    flush=True,
-                )
+                if verbose_batches:
+                    print(
+                        f"epoch={epoch:03d} batch={batch_index:02d}/{num_batches:02d} "
+                        f"loss={float(loss):.6f}",
+                        flush=True,
+                    )
             train_loss = total_loss / max(total_count, 1)
             validation = _evaluate_loader(
                 model, loaders["validation"], criterion, resolved_device

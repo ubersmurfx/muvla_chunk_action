@@ -10,43 +10,32 @@ import numpy as np
 import torch
 from torch import nn
 
-FEATURE_NAMES = (
-    "overlap_l2_mean",
-    "bid_lb",
-    "vlm_l2_top",
-    "causal_z_exec_l2",
-    "cusum_exec_l2",
-    "ema_dev_exec_l2",
-    "memory_cos_dist",
-    "memory_l2",
-    "a7_cos_trans",
-    "a14_trans",
-    "a15_rot",
-    "a16_grip",
-)
+from classifiers.common.dataset import FEATURE_NAMES, check_feature_names
+
 CHECKPOINT_VERSION = 1
 DEFAULT_HIDDEN_DIMS = (32, 16)
 
 
 @dataclass(frozen=True)
 class ModelConfig:
-    input_dim: int = 12
+    input_dim: int = len(FEATURE_NAMES)
     hidden_dims: tuple[int, int] = DEFAULT_HIDDEN_DIMS
     dropout: float = 0.1
 
 
 class ImportanceMLP(nn.Module):
-    """Pointwise 12 -> 1 MLP; arbitrary leading dimensions are preserved."""
+    """Pointwise ``input_dim -> 1`` MLP; arbitrary leading dimensions are preserved."""
 
     def __init__(
         self,
-        input_dim: int = 12,
+        input_dim: int = len(FEATURE_NAMES),
         hidden_dims: Sequence[int] = DEFAULT_HIDDEN_DIMS,
         dropout: float = 0.1,
     ):
         super().__init__()
-        if input_dim != len(FEATURE_NAMES):
-            raise ValueError(f"input_dim must be {len(FEATURE_NAMES)}, got {input_dim}")
+        input_dim = int(input_dim)
+        if input_dim < 1:
+            raise ValueError(f"input_dim must be positive, got {input_dim}")
         hidden_dims = tuple(int(value) for value in hidden_dims)
         if len(hidden_dims) != 2 or any(value < 1 for value in hidden_dims):
             raise ValueError("hidden_dims must contain two positive integers")
@@ -77,9 +66,8 @@ class FeatureNormalizer:
 
     @classmethod
     def fit(cls, features: np.ndarray, feature_names: Sequence[str] = FEATURE_NAMES) -> "FeatureNormalizer":
-        x = _as_feature_matrix(features)
-        names = tuple(feature_names)
-        _check_feature_names(names)
+        names = check_feature_names(feature_names)
+        x = _as_feature_matrix(features, len(names))
         finite_count = np.isfinite(x).sum(axis=0)
         if np.any(finite_count == 0):
             missing = [names[i] for i in np.where(finite_count == 0)[0]]
@@ -91,7 +79,7 @@ class FeatureNormalizer:
         return cls(mean.astype(np.float32), std.astype(np.float32), names)
 
     def transform(self, features: np.ndarray) -> np.ndarray:
-        x = _as_feature_matrix(features)
+        x = _as_feature_matrix(features, len(self.feature_names))
         z = (x - self.mean) / self.std
         return np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
@@ -105,11 +93,10 @@ class FeatureNormalizer:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "FeatureNormalizer":
-        names = tuple(value["feature_names"])
-        _check_feature_names(names)
+        names = check_feature_names(value["feature_names"])
         mean = np.asarray(value["mean"], dtype=np.float32)
         std = np.asarray(value["std"], dtype=np.float32)
-        if mean.shape != (12,) or std.shape != (12,) or np.any(std <= 0):
+        if mean.shape != (len(names),) or std.shape != (len(names),) or np.any(std <= 0):
             raise ValueError("invalid checkpoint normalizer")
         return cls(mean, std, names)
 
@@ -142,8 +129,9 @@ class ImportancePredictor:
 
     def predict_step(self, features: np.ndarray) -> int:
         x = np.asarray(features)
-        if x.shape != (12,):
-            raise ValueError(f"step features must have shape (12,), got {x.shape}")
+        width = self.model.config.input_dim
+        if x.shape != (width,):
+            raise ValueError(f"step features must have shape ({width},), got {x.shape}")
         return int(self.predict_proba(x) >= self.threshold)
 
     @classmethod
@@ -151,7 +139,7 @@ class ImportancePredictor:
         payload = torch.load(Path(checkpoint), map_location="cpu")
         if int(payload.get("version", -1)) != CHECKPOINT_VERSION:
             raise ValueError(f"unsupported checkpoint version: {payload.get('version')}")
-        _check_feature_names(tuple(payload["feature_names"]))
+        check_feature_names(payload["feature_names"])
         cfg = payload["model_config"]
         model = ImportanceMLP(
             input_dim=int(cfg["input_dim"]),
@@ -173,7 +161,7 @@ def make_checkpoint(
 ) -> dict[str, Any]:
     return {
         "version": CHECKPOINT_VERSION,
-        "feature_names": list(FEATURE_NAMES),
+        "feature_names": list(normalizer.feature_names),
         "model_config": asdict(model.config),
         "model_state": model.state_dict(),
         "normalizer": normalizer.to_dict(),
@@ -184,15 +172,10 @@ def make_checkpoint(
     }
 
 
-def _check_feature_names(names: tuple[str, ...]) -> None:
-    if names != FEATURE_NAMES:
-        raise ValueError(f"feature order mismatch: expected {FEATURE_NAMES}, got {names}")
-
-
-def _as_feature_matrix(features: np.ndarray) -> np.ndarray:
+def _as_feature_matrix(features: np.ndarray, width: int) -> np.ndarray:
     x = np.asarray(features, dtype=np.float32)
     if x.ndim == 1:
         x = x[None, :]
-    if x.ndim != 2 or x.shape[1] != len(FEATURE_NAMES):
-        raise ValueError(f"expected shape (N, {len(FEATURE_NAMES)}), got {x.shape}")
+    if x.ndim != 2 or x.shape[1] != width:
+        raise ValueError(f"expected shape (N, {width}), got {x.shape}")
     return x
