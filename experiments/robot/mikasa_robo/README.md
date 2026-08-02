@@ -218,3 +218,25 @@ CUDA_VISIBLE_DEVICES=0 uv run python scripts/chunk_metrics_cli.py \
 `memory.npz`, если он присутствует. Обработка идёт по одному эпизоду в стабильном
 лексикографическом порядке; итоговая сводка показывает finite/NaN и число эпизодов с
 недоступными VLM/memory данными. Старый CSV schema отклоняется.
+
+
+## 6. XGBoost / CatBoost importance classifiers
+
+Код вынесен в отдельную папку [`classifiers/`](../../classifiers/):
+`classifiers/xgboost/`, `classifiers/catboost/` (+ `classifiers/common/`).
+
+Вход: 12 метрик → выход: вектор `{0,1}` (важные кадры). Метки из `transition_ticks` → `{k-1, k}`.
+Train/val/test: 70/10/20 эпизодов на задачу.
+
+```bash
+uv sync --extra boost
+
+# нужен dataset.npz (12 метрик + splits); см. classifiers/README.md
+uv run python -m classifiers.xgboost.train \
+  --dataset path/to/dataset.npz \
+  --out outputs/xgboost/mikasa3
+
+uv run python -m classifiers.catboost.train \
+  --dataset path/to/dataset.npz \
+  --out outputs/catboost/mikasa3
+```
